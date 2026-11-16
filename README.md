@@ -1,29 +1,47 @@
-# Sara AI — Render starter
+# Sara AI integrated routine scheduler (v2)
 
-A small FastAPI backend and browser dashboard for the Sara AI ESP32 wearable.
+## What this version adds
+- Parent dashboard to add, edit, pause, and delete routines.
+- Daily schedule checking in Asia/Kolkata time.
+- A due routine sends a structured `sara_action` WebSocket command to ESP32_001.
+- Offline commands are queued in SQLite and sent when the device reconnects.
+- Gemini chooses a short child-friendly reply and a local MP3 track number.
+- ESP32 button events (`start`, `done`, `sos`) are handled by the backend.
+- Dashboard chat sends the selected MP3 command to the wearable.
 
-## Deploy to Render
-1. Extract this ZIP on your PC.
-2. Create a **private** GitHub repository named `sara-ai-backend`.
-3. In PowerShell opened in this extracted folder, run:
+## Deploy
+1. Replace the files in your GitHub repository with the contents of this folder.
+2. Commit and push to `main`; Render should redeploy automatically.
+3. In Render > sara-ai-backend > Environment, set `GEMINI_API_KEY`.
+4. Keep `GEMINI_MODEL=gemini-3.8-flash`, `DEVICE_ID=ESP32_001`, `SARA_TIMEZONE=Asia/Kolkata`.
+5. Test `/health`, then open `/` and create a routine one or two minutes ahead.
+6. Keep the ESP32 online and confirm it receives a `sara_action` command.
 
-```powershell
-git init
-git add .
-git commit -m "Initial Sara AI backend"
-git branch -M main
-git remote add origin https://github.com/YOUR_GITHUB_USERNAME/sara-ai-backend.git
-git push -u origin main
-```
+## Firmware
+The `firmware/Sara_AI_Final_integrated.ino` sketch is based on the uploaded Sara_AI_Final.ino and updated to:
+- parse `type=sara_action`, `action=play_track`, `track`, and `text`;
+- play the requested local track rather than always playing track 2 for every backend text;
+- report START/DONE/SOS events to the backend. DONE and SOS replies are chosen by the backend.
 
-4. In Render choose **New + → Blueprint**, connect the repository, and apply the `render.yaml` blueprint.
-5. After deployment, test `https://YOUR-SERVICE.onrender.com/health` and open `https://YOUR-SERVICE.onrender.com/`.
-6. Optional: set `OPENAI_API_KEY` in Render → service → Environment. Without it, simple built-in fallback replies work.
+Before upload, enter Wi-Fi credentials, ThingSpeak IDs/keys, and the Render hostname locally in the sketch. Never commit real secrets to GitHub.
 
-## ESP32 WebSocket
-Use `wss://YOUR-SERVICE.onrender.com/ws/voice/ESP32_001` (replace hostname with the one Render assigns).
+## SD card naming
+The firmware uses DFPlayer `playMp3Folder(n)`. Store files in a folder named `MP3` on the card:
+- `/MP3/0001.mp3` welcome
+- `/MP3/0002.mp3` general reminder
+- `/MP3/0003.mp3` celebration
+- `/MP3/0004.mp3` SOS sound
+- `/MP3/0005.mp3` water
+- `/MP3/0006.mp3` study
+- `/MP3/0007.mp3` encouragement
+- `/MP3/0008.mp3` retry
 
-## Important hardware limits
-This starter accepts JSON events and text messages over WebSocket. It does **not** stream microphone audio or return live speech audio to the ESP32. MAX4466 is an analogue microphone/amplifier and DFPlayer Mini plays prerecorded MP3 files from its microSD card; it cannot play arbitrary live AI audio. With the listed hardware, use buttons/events + text responses and prerecorded DFPlayer prompts. Dynamic AI speech from the wearable needs a suitable audio streaming/playback design and additional compatible hardware.
+Routine track number is editable in the parent dashboard. Make sure the chosen number matches a real MP3 file on the card. Track number 0 means display-only.
 
-SOS events are logged/acknowledged only; no SMS, phone call, or guardian notification is configured. This is not an emergency service. Free Render web services may sleep after inactivity, so first reconnect can take time.
+## Important limitations
+- MAX4466 + ADS1115 in this firmware is not speech-to-text. It measures sound level only. The current device cannot send spoken child speech to Gemini.
+- DFPlayer Mini plays pre-recorded MP3 files only. Gemini's generated sentence is displayed on OLED/dashboard, while the selected prerecorded MP3 is played.
+- The SOS button only logs an event and plays a local sound; no SMS, call, or guardian notification provider is connected. Do not rely on it as an emergency service.
+- This starter dashboard has no parent login. Do not expose private child information or treat the public URL as secure.
+- **Render free service storage is ephemeral.** The SQLite database in this starter can be lost on redeploy/restart. For durable routines and event history, attach a persistent Render disk (paid plan where available) or migrate to managed PostgreSQL before relying on it.
+- Free Render instances may sleep. A sleeping service cannot run a precise reminder at the due time; keep the service active or use an always-on/paid host for dependable scheduling.
