@@ -1,4 +1,74 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sara AI</title><style>
-:root{font-family:Inter,system-ui,Arial,sans-serif;color:#20263a;background:#f4f6fb}*{box-sizing:border-box}body{margin:0;padding:28px}.wrap{max-width:900px;margin:auto}.hero{background:linear-gradient(120deg,#5546a8,#8d79d6);color:white;padding:28px;border-radius:20px}.hero h1{margin:0 0 8px;font-size:32px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px}.card{background:white;border-radius:16px;padding:20px;box-shadow:0 4px 18px #1b245010}.status{font-weight:700;color:#a15a00}.feed{height:260px;overflow:auto;background:#f7f8fc;border-radius:12px;padding:12px}.msg{padding:10px 12px;margin:8px 0;border-radius:12px;background:#e9e6fa}.msg.me{background:#e5f3ec;text-align:right}.controls{display:flex;gap:8px;margin-top:10px}input{flex:1;min-width:0;padding:12px;border:1px solid #ccd1df;border-radius:10px}button{border:0;border-radius:10px;padding:11px 15px;background:#5b4bb7;color:white;cursor:pointer}button.alt{background:#e9e6fa;color:#42358d}.quick{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}@media(max-width:650px){body{padding:14px}.grid{grid-template-columns:1fr}}
-</style></head><body><main class="wrap"><header class="hero"><h1>✨ Sara AI</h1><div>Your gentle routine companion</div><p>Connect, check device status, and chat with Sara.</p></header><section class="grid"><article class="card"><h2>Device</h2><p id="status" class="status">Checking…</p><p id="detail">Device ID: ESP32_001</p><button class="alt" onclick="refreshStatus()">Refresh status</button></article><article class="card"><h2>Quick routine</h2><p>Send a simple encouragement prompt.</p><div class="quick"><button onclick="sendQuick('Remind me to drink water')">Water</button><button onclick="sendQuick('Help me start studying')">Study</button><button onclick="sendQuick('I finished my task')">Done</button></div></article></section><section class="card" style="margin-top:18px"><h2>Talk to Sara</h2><div id="feed" class="feed"><div class="msg">Hello, little star! I am Sara. What shall we do next?</div></div><div class="controls"><input id="message" placeholder="Type a message…" onkeydown="if(event.key==='Enter')send()"><button onclick="send()">Send</button></div><p><small>Browser speech is optional and plays on this computer, not on the wearable.</small></p></section></main><script>
-const id='ESP32_001';function add(t,me=false){let d=document.createElement('div');d.className='msg'+(me?' me':'');d.textContent=t;document.getElementById('feed').appendChild(d);document.getElementById('feed').scrollTop=99999}async function send(){let i=document.getElementById('message'),m=i.value.trim();if(!m)return;i.value='';add(m,true);try{let r=await fetch('/api/v1/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:m,device_id:id})});let j=await r.json();add(j.reply);if('speechSynthesis'in window)speechSynthesis.speak(new SpeechSynthesisUtterance(j.reply))}catch(e){add('I could not reach the server. Please try again.')}}function sendQuick(m){document.getElementById('message').value=m;send()}async function refreshStatus(){try{let r=await fetch('/api/v1/status/'+id),j=await r.json();document.getElementById('status').textContent=j.connected?'Connected':'Waiting for device';document.getElementById('detail').textContent='Device ID: '+id+(j.last_seen?' · Last seen: '+j.last_seen:'')}catch(e){document.getElementById('status').textContent='Server unavailable'}}refreshStatus();</script></body></html>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sara AI · Parent Dashboard</title>
+<style>
+:root{font-family:Inter,system-ui,Arial,sans-serif;color:#20263a;background:#f4f6fb}
+*{box-sizing:border-box}body{margin:0;padding:24px}.wrap{max-width:1080px;margin:auto}
+.hero{background:linear-gradient(120deg,#51439b,#8975d2);color:white;padding:26px;border-radius:20px}
+.hero h1{margin:0 0 6px}.muted{color:#667085;font-size:13px}.hero .muted{color:#e5e0ff}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}
+.card{background:#fff;border-radius:16px;padding:18px;box-shadow:0 4px 18px #1b245010;margin-top:16px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.status{font-weight:700}
+input,select,textarea{font:inherit;padding:10px;border:1px solid #cbd0dc;border-radius:9px;width:100%}
+label{display:block;font-size:13px;font-weight:650;margin:9px 0 5px}
+button{border:0;border-radius:9px;padding:10px 14px;background:#5b4bb7;color:white;cursor:pointer}
+button.alt{background:#eeeafb;color:#46388f}button.danger{background:#a93345}
+.formgrid{display:grid;grid-template-columns:1fr 150px 110px;gap:10px}
+.days{display:flex;gap:9px;flex-wrap:wrap;margin:8px 0}.days label{font-weight:400;margin:0}
+.days input{width:auto}.routine{border:1px solid #e5e7ef;padding:12px;border-radius:12px;margin:9px 0}
+.routine strong{display:inline-block;min-width:110px}
+.feed{height:210px;overflow:auto;background:#f7f8fc;border-radius:10px;padding:10px}
+.msg{padding:9px 11px;margin:7px 0;border-radius:10px;background:#e9e6fa}
+.msg.me{background:#e5f3ec;text-align:right}.chatrow{display:flex;gap:8px;margin-top:10px}
+.chatrow input{flex:1}.small{font-size:12px;color:#687083}
+@media(max-width:700px){body{padding:12px}.grid{grid-template-columns:1fr}.formgrid{grid-template-columns:1fr 1fr}.formgrid>*:first-child{grid-column:1/-1}}
+</style></head><body><main class="wrap">
+<header class="hero"><h1>✨ Sara AI</h1><div>Parent routine dashboard</div>
+<p class="muted">Set your child's routine. Sara's backend checks the time and sends the selected local MP3 instruction to the ESP32.</p></header>
+<section class="grid">
+<article class="card"><h2>Wearable status</h2><p id="status" class="status">Checking…</p><p id="detail" class="muted">Device: ESP32_001</p><button class="alt" onclick="refreshStatus()">Refresh</button></article>
+<article class="card"><h2>How voice works</h2><p>Gemini creates a short response and selects a local MP3 track. The DFPlayer plays that track from the SD card. It does not speak newly generated text.</p><p class="small">Schedule timezone: Asia/Kolkata (IST). Keep the device connected to Wi-Fi for live delivery.</p></article>
+</section>
+<section class="card"><h2 id="formTitle">Add a daily routine</h2>
+<form id="routineForm" onsubmit="saveRoutine(event)">
+<input type="hidden" id="routineId">
+<div class="formgrid">
+<div><label>Routine name</label><input id="title" required maxlength="80" placeholder="Brush teeth"></div>
+<div><label>Time (IST)</label><input id="time" type="time" required value="07:15"></div>
+<div><label>MP3 track number</label><input id="track" type="number" min="1" max="99" required value="2"></div>
+</div>
+<label>What Sara should say (OLED text) / reminder</label><input id="prompt" required maxlength="240" placeholder="Time to brush your teeth, little star!">
+<label>Repeat on</label><div class="days" id="days">
+<label><input type="checkbox" value="0" checked> Mon</label><label><input type="checkbox" value="1" checked> Tue</label>
+<label><input type="checkbox" value="2" checked> Wed</label><label><input type="checkbox" value="3" checked> Thu</label>
+<label><input type="checkbox" value="4" checked> Fri</label><label><input type="checkbox" value="5" checked> Sat</label><label><input type="checkbox" value="6" checked> Sun</label></div>
+<div class="row"><button type="submit">Save routine</button><button type="button" class="alt" onclick="resetForm()">Clear</button></div>
+<p class="small">Track numbers must match /MP3/0001.mp3, /MP3/0002.mp3, etc. Enter the number of the voice file you want this routine to play.</p>
+</form>
+</section>
+<section class="card"><h2>Scheduled routines</h2><div id="routines">Loading routines…</div></section>
+<section class="grid">
+<article class="card"><h2>Chat with Sara</h2><div id="feed" class="feed"><div class="msg">Hello, little star! I am Sara. What shall we do next?</div></div>
+<div class="chatrow"><input id="message" placeholder="Type a message…" onkeydown="if(event.key==='Enter')sendChat()"><button onclick="sendChat()">Send</button></div>
+<p class="small">The reply appears here and the selected MP3 command is sent to the wearable when it is connected.</p></article>
+<article class="card"><h2>Recent activity</h2><div id="events" class="feed">Waiting for events…</div><button class="alt" onclick="refreshEvents()">Refresh activity</button></article>
+</section>
+<p class="small">Prototype notice: this starter dashboard has no parent login yet. Do not publish private child information or use it as an emergency-alert service. Render's free filesystem is temporary; configure persistent storage or a managed database before relying on saved routines long-term.</p>
+</main><script>
+const id='ESP32_001';const dayNames=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+async function api(url,opts={}){const r=await fetch(url,{headers:{'Content-Type':'application/json',...(opts.headers||{})},...opts});if(!r.ok)throw new Error((await r.text())||r.statusText);return r.json()}
+function addMsg(t,me=false){const d=document.createElement('div');d.className='msg'+(me?' me':'');d.textContent=t;const f=document.getElementById('feed');f.appendChild(d);f.scrollTop=f.scrollHeight}
+async function sendChat(){const i=document.getElementById('message'),m=i.value.trim();if(!m)return;i.value='';addMsg(m,true);try{const j=await api('/api/v1/chat',{method:'POST',body:JSON.stringify({message:m,device_id:id})});addMsg(j.reply+' (MP3 track '+j.track+')');}catch(e){addMsg('Could not reach Sara backend. '+e.message)}}
+async function refreshStatus(){try{const j=await api('/api/v1/status/'+id);document.getElementById('status').textContent=j.connected?'Connected':'Waiting for wearable';document.getElementById('detail').textContent='Device: '+id+' · Timezone: '+j.timezone+(j.last_seen?' · Last event: '+j.last_seen:'')}catch(e){document.getElementById('status').textContent='Server unavailable'}}
+async function loadRoutines(){try{const rows=await api('/api/v1/routines');const box=document.getElementById('routines');if(!rows.length){box.textContent='No routines yet. Add the first routine above.';return}box.innerHTML=rows.map(r=>`<div class="routine"><div class="row"><strong>${esc(r.time)}</strong><b>${esc(r.title)}</b><span class="small">MP3 ${r.track} · ${r.enabled?'Enabled':'Paused'} · ${r.days.map(d=>dayNames[d]).join(', ')}</span></div><div>${esc(r.prompt)}</div><div class="row" style="margin-top:8px"><button class="alt" onclick="editRoutine(${r.id})">Edit</button><button class="alt" onclick="toggleRoutine(${r.id},${!r.enabled})">${r.enabled?'Pause':'Enable'}</button><button class="danger" onclick="deleteRoutine(${r.id})">Delete</button></div></div>`).join('')}catch(e){document.getElementById('routines').textContent='Could not load routines: '+e.message}}
+function selectedDays(){return [...document.querySelectorAll('#days input:checked')].map(x=>Number(x.value))}
+function setDays(days){document.querySelectorAll('#days input').forEach(x=>x.checked=days.includes(Number(x.value)))}
+function resetForm(){document.getElementById('routineForm').reset();document.getElementById('routineId').value='';document.getElementById('formTitle').textContent='Add a daily routine';document.getElementById('time').value='07:15';document.getElementById('track').value='2';setDays([0,1,2,3,4,5,6])}
+async function saveRoutine(e){e.preventDefault();const rid=document.getElementById('routineId').value;const data={title:document.getElementById('title').value,time:document.getElementById('time').value,track:Number(document.getElementById('track').value),prompt:document.getElementById('prompt').value,days:selectedDays(),enabled:true};try{await api(rid?'/api/v1/routines/'+rid:'/api/v1/routines',{method:rid?'PUT':'POST',body:JSON.stringify(data)});resetForm();await loadRoutines()}catch(e){alert('Could not save routine: '+e.message)}}
+async function editRoutine(id){const rows=await api('/api/v1/routines');const r=rows.find(x=>x.id===id);if(!r)return;document.getElementById('routineId').value=r.id;document.getElementById('title').value=r.title;document.getElementById('time').value=r.time;document.getElementById('track').value=r.track;document.getElementById('prompt').value=r.prompt;setDays(r.days);document.getElementById('formTitle').textContent='Edit routine #'+r.id;window.scrollTo({top:document.getElementById('routineForm').getBoundingClientRect().top+scrollY-20,behavior:'smooth'})}
+async function toggleRoutine(id,enabled){const rows=await api('/api/v1/routines');const r=rows.find(x=>x.id===id);if(!r)return;await api('/api/v1/routines/'+id,{method:'PUT',body:JSON.stringify({...r,enabled})});loadRoutines()}
+async function deleteRoutine(id){if(!confirm('Delete this routine?'))return;await api('/api/v1/routines/'+id,{method:'DELETE'});loadRoutines()}
+async function refreshEvents(){try{const rows=await api('/api/v1/events?limit=30');document.getElementById('events').innerHTML=rows.map(e=>`<div class="msg"><b>${esc(e.event)}</b><br>${esc(e.detail)}<div class="small">${esc(e.created_at)}</div></div>`).join('')||'No activity yet'}catch(e){document.getElementById('events').textContent=e.message}}
+loadRoutines();refreshStatus();refreshEvents();setInterval(refreshStatus,10000);setInterval(refreshEvents,15000);
+</script></body></html>
