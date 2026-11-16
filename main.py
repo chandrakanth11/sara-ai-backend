@@ -5,12 +5,14 @@ import asyncio
 import logging
 import wave
 import io
+import secrets
+import httpx
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Header
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -25,10 +27,17 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("sara-ai")
 
 DEVICE_ID = os.getenv("DEVICE_ID", "ESP32_001")
+DEVICE_AUTH_TOKEN = os.getenv("DEVICE_AUTH_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 TIMEZONE = ZoneInfo(os.getenv("SARA_TIMEZONE", "Asia/Kolkata"))
 DB_PATH = os.getenv("SARA_DB_PATH", "sara_data.db")
+PARENT_DASHBOARD_TOKEN = os.getenv("PARENT_DASHBOARD_TOKEN", "").strip()
+PARENT_PHONE_NUMBERS = [x.strip() for x in os.getenv("PARENT_PHONE_NUMBERS", "").split(",") if x.strip()]
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+TWILIO_SMS_FROM = os.getenv("TWILIO_SMS_FROM", "").strip()
+TWILIO_WHATSAPP_FROM = os.getenv("TWILIO_WHATSAPP_FROM", "").strip()
 
 TRACKS = {
     "welcome": 1, "reminder": 2, "celebration": 3, "sos": 4,
@@ -37,6 +46,7 @@ TRACKS = {
 clients: dict[str, WebSocket] = {}
 client_lock = asyncio.Lock()
 scheduler_task = None
+notification_task = None
 
 
 @contextmanager
@@ -66,6 +76,29 @@ def init_db():
         con.execute("""CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
             event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS locations (
+            device_id TEXT PRIMARY KEY, latitude REAL, longitude REAL,
+            gps_fix INTEGER NOT NULL DEFAULT 0, satellites INTEGER,
+            gps_age_ms INTEGER, gps_time TEXT, updated_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS location_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
+            latitude REAL NOT NULL, longitude REAL NOT NULL,
+            satellites INTEGER, gps_time TEXT, updated_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS sos_alerts (
+            alert_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, detail TEXT,
+            latitude REAL, longitude REAL, location_available INTEGER NOT NULL DEFAULT 0,
+            location_is_last_known INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, alert_id TEXT NOT NULL,
+            device_id TEXT NOT NULL, channel TEXT NOT NULL, recipient TEXT NOT NULL,
+            body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+            provider_sid TEXT, next_attempt_at TEXT, created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL, UNIQUE(alert_id, channel, recipient))""")
+        # Safe additive migration for databases created by an earlier safety build.
+        sos_columns = {row[1] for row in con.execute("PRAGMA table_info(sos_alerts)").fetchall()}
+        if "location_is_last_known" not in sos_columns:
+            con.execute("ALTER TABLE sos_alerts ADD COLUMN location_is_last_known INTEGER NOT NULL DEFAULT 0")
         con.commit()
 
 
@@ -115,6 +148,180 @@ async def flush_pending(device_id: str, ws: WebSocket):
         except Exception:
             log.exception("Could not send pending command")
             break
+
+
+
+def require_parent(x_parent_token: str | None):
+    if not PARENT_DASHBOARD_TOKEN:
+        raise HTTPException(503, "Parent dashboard token is not configured on the server")
+    if not x_parent_token or not secrets.compare_digest(x_parent_token, PARENT_DASHBOARD_TOKEN):
+        raise HTTPException(401, "Parent authorization required")
+
+
+def store_location(device_id: str, data: dict[str, Any]):
+    fix = bool(data.get("gps_fix", data.get("latitude") is not None and data.get("longitude") is not None))
+    lat = data.get("latitude")
+    lon = data.get("longitude")
+    if fix and lat is not None and lon is not None:
+        lat, lon = float(lat), float(lon)
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return
+    else:
+        lat = lon = None
+    now = datetime.now(timezone.utc).isoformat()
+    satellites = data.get("satellites")
+    gps_age = data.get("gps_age_ms")
+    gps_time = str(data.get("gps_time", ""))[:40] or None
+    with db() as con:
+        if fix and lat is not None and lon is not None:
+            con.execute("""INSERT INTO locations(device_id,latitude,longitude,gps_fix,satellites,gps_age_ms,gps_time,updated_at)
+                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET
+                latitude=excluded.latitude, longitude=excluded.longitude, gps_fix=1,
+                satellites=excluded.satellites, gps_age_ms=excluded.gps_age_ms,
+                gps_time=excluded.gps_time, updated_at=excluded.updated_at""",
+                (device_id, lat, lon, 1, satellites, gps_age, gps_time, now))
+            con.execute("INSERT INTO location_history(device_id,latitude,longitude,satellites,gps_time,updated_at) VALUES(?,?,?,?,?,?)",
+                        (device_id, lat, lon, satellites, gps_time, now))
+        else:
+            # Preserve the last valid coordinates, but mark current GPS reception as unavailable.
+            con.execute("""INSERT INTO locations(device_id,gps_fix,satellites,gps_age_ms,gps_time,updated_at)
+                VALUES(?,0,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET
+                gps_fix=0, satellites=excluded.satellites, gps_age_ms=excluded.gps_age_ms,
+                gps_time=excluded.gps_time, updated_at=excluded.updated_at""",
+                (device_id, satellites, gps_age, gps_time, now))
+        con.commit()
+
+
+def current_location(device_id: str):
+    with db() as con:
+        row = con.execute("SELECT * FROM locations WHERE device_id=?", (device_id,)).fetchone()
+    return dict(row) if row else None
+
+
+async def twilio_send(channel: str, recipient: str, body: str):
+    if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN):
+        raise RuntimeError("Twilio account credentials are not configured")
+    if channel == "sms":
+        sender = TWILIO_SMS_FROM
+        to = recipient
+    else:
+        sender = TWILIO_WHATSAPP_FROM
+        to = recipient if recipient.startswith("whatsapp:") else "whatsapp:" + recipient
+        if sender and not sender.startswith("whatsapp:"):
+            sender = "whatsapp:" + sender
+    if not sender:
+        raise RuntimeError(f"Twilio {channel} sender is not configured")
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(url, data={"From": sender, "To": to, "Body": body},
+                                     auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN))
+    response.raise_for_status()
+    payload = response.json()
+    return str(payload.get("sid", ""))
+
+
+async def attempt_notification(notification_id: int):
+    with db() as con:
+        row = con.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
+    if not row or row["status"] == "sent":
+        return
+    if not PARENT_PHONE_NUMBERS or not TWILIO_ACCOUNT_SID or not TWILIO_AUTH_TOKEN:
+        with db() as con:
+            con.execute("UPDATE notifications SET status='waiting_config',last_error=?,updated_at=? WHERE id=?",
+                         ("Configure Twilio and PARENT_PHONE_NUMBERS", datetime.now(timezone.utc).isoformat(), notification_id))
+            con.commit()
+        return
+    try:
+        sid = await twilio_send(row["channel"], row["recipient"], row["body"])
+        with db() as con:
+            con.execute("UPDATE notifications SET status='sent',attempts=attempts+1,provider_sid=?,last_error=NULL,updated_at=? WHERE id=?",
+                         (sid, datetime.now(timezone.utc).isoformat(), notification_id))
+            con.commit()
+        log.info("Parent %s notification sent; provider SID=%s", row["channel"], sid)
+    except Exception as exc:
+        attempts = int(row["attempts"]) + 1
+        delay = min(300, 15 * (2 ** min(attempts, 4)))
+        next_at = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + delay, timezone.utc).isoformat()
+        with db() as con:
+            con.execute("UPDATE notifications SET status='retrying',attempts=?,last_error=?,next_attempt_at=?,updated_at=? WHERE id=?",
+                         (attempts, type(exc).__name__, next_at, datetime.now(timezone.utc).isoformat(), notification_id))
+            con.commit()
+        log.warning("Parent notification failed (%s), attempt %d", type(exc).__name__, attempts)
+
+
+async def notification_retry_loop():
+    while True:
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and PARENT_PHONE_NUMBERS:
+                with db() as con:
+                    rows = con.execute("SELECT id FROM notifications WHERE status IN ('pending','retrying','waiting_config') AND attempts < 5 AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY id LIMIT 20", (now,)).fetchall()
+            else:
+                rows = []
+            for row in rows:
+                await attempt_notification(int(row["id"]))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Notification retry loop failed")
+        await asyncio.sleep(10)
+
+
+async def create_sos_alert(device_id: str, data: dict[str, Any]):
+    alert_id = str(data.get("alert_id") or f"{device_id}-{int(datetime.now(timezone.utc).timestamp())}")[:100]
+    detail = str(data.get("message", "SOS button pressed"))[:500]
+    # Prefer fresh coordinates carried in the SOS packet; otherwise use last known GPS fix.
+    lat, lon = data.get("latitude"), data.get("longitude")
+    has_fix = bool(data.get("gps_fix", lat is not None and lon is not None)) and lat is not None and lon is not None
+    fresh_location = has_fix
+    if has_fix:
+        try:
+            lat, lon = float(lat), float(lon)
+            has_fix = -90 <= lat <= 90 and -180 <= lon <= 180
+        except (TypeError, ValueError):
+            has_fix = False
+    if has_fix:
+        store_location(device_id, {"gps_fix": True, "latitude": lat, "longitude": lon,
+                                   "satellites": data.get("satellites"), "gps_age_ms": data.get("gps_age_ms")})
+    else:
+        fresh_location = False
+        last = current_location(device_id)
+        if last and last.get("latitude") is not None:
+            lat, lon = last["latitude"], last["longitude"]
+            has_fix = True
+    created = datetime.now(timezone.utc).isoformat()
+    with db() as con:
+        cur = con.execute("INSERT OR IGNORE INTO sos_alerts(alert_id,device_id,detail,latitude,longitude,location_available,location_is_last_known,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                          (alert_id, device_id, detail, lat if has_fix else None, lon if has_fix else None, int(has_fix), int(has_fix and not fresh_location), created))
+        con.commit()
+        inserted = cur.rowcount == 1
+    if inserted:
+        maps = f"https://maps.google.com/?q={lat},{lon}" if has_fix else "GPS fix unavailable; showing last known location if available."
+        if has_fix and fresh_location:
+            place_text = f"GPS location at SOS time: {lat:.6f}, {lon:.6f}\nMap: https://maps.google.com/?q={lat},{lon}"
+        elif has_fix:
+            place_text = f"LAST KNOWN LOCATION (GPS was not fresh at SOS time): {lat:.6f}, {lon:.6f}\nMap: https://maps.google.com/?q={lat},{lon}"
+        else:
+            place_text = "Location: GPS fix unavailable; no previous location is stored."
+        body = ("SARA AI SOS ALERT\nA child has pressed the SOS button.\n"
+                f"Device: {device_id}\nTime (UTC): {created}\n{place_text}\n"
+                "Please contact the child immediately. This is an automated device alert.")
+        with db() as con:
+            for channel in ("sms", "whatsapp"):
+                for recipient in PARENT_PHONE_NUMBERS:
+                    target = recipient if channel == "sms" else (recipient if recipient.startswith("whatsapp:") else "whatsapp:" + recipient)
+                    con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
+                                 (alert_id, device_id, channel, target, body, created, created))
+            con.commit()
+        log_event(device_id, "sos_alert", f"alert_id={alert_id}; location_available={has_fix}")
+        with db() as con:
+            ids = [r["id"] for r in con.execute("SELECT id FROM notifications WHERE alert_id=? AND status='pending'", (alert_id,)).fetchall()]
+        for notification_id in ids:
+            await attempt_notification(int(notification_id))
+    return {"alert_id": alert_id, "location_available": has_fix,
+            "location_is_last_known": bool(has_fix and not fresh_location),
+            "latitude": lat if has_fix else None,
+            "longitude": lon if has_fix else None, "duplicate": not inserted}
 
 
 def fallback_reply(message: str):
@@ -277,19 +484,21 @@ async def scheduler_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global scheduler_task
+    global scheduler_task, notification_task
     init_db()
     scheduler_task = asyncio.create_task(scheduler_loop())
+    notification_task = asyncio.create_task(notification_retry_loop())
     yield
-    if scheduler_task:
-        scheduler_task.cancel()
-        try:
-            await scheduler_task
-        except asyncio.CancelledError:
-            pass
+    for task in (scheduler_task, notification_task):
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
-app = FastAPI(title="Sara AI", version="3.0.0", lifespan=lifespan)
+app = FastAPI(title="Sara AI", version="4.0.0", lifespan=lifespan)
 
 
 class ChatRequest(BaseModel):
@@ -308,7 +517,7 @@ class RoutineRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "Sara AI", "version": "3.0.0"}
+    return {"status": "ok", "service": "Sara AI", "version": "4.0.0"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -330,6 +539,13 @@ def config():
         "audio_input": "8kHz mono PCM WAV",
         "timezone": str(TIMEZONE),
         "track_map": TRACKS,
+        "parent_safety": {
+            "gps_sharing": "periodic_and_sos",
+            "sos_channels": ["sms", "whatsapp"],
+            "parent_dashboard_token_configured": bool(PARENT_DASHBOARD_TOKEN),
+            "device_auth_configured": bool(DEVICE_AUTH_TOKEN),
+            "notification_provider_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM and TWILIO_WHATSAPP_FROM and PARENT_PHONE_NUMBERS),
+        },
     }
 
 
@@ -401,11 +617,64 @@ def delete_routine(routine_id: int):
 
 
 @app.get("/api/v1/events")
-def get_events(limit: int = 30):
+def get_events(limit: int = 30, x_parent_token: str | None = Header(default=None)):
+    require_parent(x_parent_token)
     limit = max(1, min(limit, 100))
     with db() as con:
         rows = con.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(row) for row in rows]
+
+
+
+@app.get("/api/v1/parent/safety")
+def parent_safety(x_parent_token: str | None = Header(default=None)):
+    require_parent(x_parent_token)
+    location = current_location(DEVICE_ID)
+    with db() as con:
+        alerts = con.execute("SELECT alert_id,device_id,detail,latitude,longitude,location_available,location_is_last_known,created_at FROM sos_alerts ORDER BY created_at DESC LIMIT 20").fetchall()
+        notices = con.execute("SELECT alert_id,channel,recipient,status,attempts,last_error,provider_sid,updated_at FROM notifications ORDER BY id DESC LIMIT 40").fetchall()
+    return {
+        "device_id": DEVICE_ID,
+        "connected": DEVICE_ID in clients,
+        "location": location,
+        "sos_alerts": [dict(r) for r in alerts],
+        "notifications": [dict(r) for r in notices],
+        "notification_setup": {
+            "parent_numbers_configured": bool(PARENT_PHONE_NUMBERS),
+            "twilio_sms_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM),
+            "twilio_whatsapp_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_FROM),
+        },
+    }
+
+
+@app.get("/api/v1/parent/location/history")
+def parent_location_history(limit: int = 100, x_parent_token: str | None = Header(default=None)):
+    require_parent(x_parent_token)
+    limit = max(1, min(limit, 500))
+    with db() as con:
+        rows = con.execute("SELECT latitude,longitude,satellites,gps_time,updated_at FROM location_history WHERE device_id=? ORDER BY id DESC LIMIT ?", (DEVICE_ID, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/v1/parent/notifications/test")
+async def parent_notification_test(x_parent_token: str | None = Header(default=None)):
+    require_parent(x_parent_token)
+    if not PARENT_PHONE_NUMBERS:
+        raise HTTPException(503, "Set PARENT_PHONE_NUMBERS in the server environment")
+    test_id = f"test-{int(datetime.now(timezone.utc).timestamp())}"
+    now = datetime.now(timezone.utc).isoformat()
+    body = "SARA AI TEST MESSAGE\nParent safety notifications are configured. This is a test, not an emergency."
+    with db() as con:
+        for channel in ("sms", "whatsapp"):
+            for recipient in PARENT_PHONE_NUMBERS:
+                target = recipient if channel == "sms" else (recipient if recipient.startswith("whatsapp:") else "whatsapp:" + recipient)
+                con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
+                             (test_id, DEVICE_ID, channel, target, body, now, now))
+        con.commit()
+        ids = [r["id"] for r in con.execute("SELECT id FROM notifications WHERE alert_id=?", (test_id,)).fetchall()]
+    for notification_id in ids:
+        await attempt_notification(int(notification_id))
+    return {"ok": True, "message": "Test notification queued; check delivery status below."}
 
 
 @app.post("/api/v1/chat")
@@ -422,9 +691,26 @@ async def chat(req: ChatRequest):
 @app.websocket("/ws/voice/{device_id}")
 async def device_ws(ws: WebSocket, device_id: str):
     await ws.accept()
+    # Require a device-auth first frame before accepting telemetry or SOS events.
+    try:
+        if not DEVICE_AUTH_TOKEN:
+            await ws.close(code=1011, reason="Device authentication is not configured")
+            return
+        auth_raw = await asyncio.wait_for(ws.receive_text(), timeout=10)
+        auth_data = json.loads(auth_raw)
+        supplied_token = str(auth_data.get("token", "")) if auth_data.get("type") == "device_auth" else ""
+        if not supplied_token or not secrets.compare_digest(supplied_token, DEVICE_AUTH_TOKEN):
+            await ws.close(code=1008, reason="Device authorization failed")
+            return
+    except Exception:
+        try:
+            await ws.close(code=1008, reason="Device authorization failed")
+        except Exception:
+            pass
+        return
     async with client_lock:
         clients[device_id] = ws
-    log_event(device_id, "device_online", "WebSocket connected")
+    log_event(device_id, "device_online", "Authenticated WebSocket connected")
     await flush_pending(device_id, ws)
     try:
         await ws.send_json({
@@ -456,7 +742,13 @@ async def device_ws(ws: WebSocket, device_id: str):
             if msg_type in ("device_event", "event"):
                 event = str(data.get("event", "event"))[:50]
                 detail = str(data.get("message", data.get("detail", "")))[:500]
-                await respond_to_device_event(device_id, event, detail)
+                if event == "sos":
+                    result = await create_sos_alert(device_id, data)
+                    await ws.send_json({"type": "sos_ack", **result})
+                    await send_sara_action(device_id, "Your SOS alert has been sent to the parent notification service. Please stay near a trusted adult.", TRACKS["sos"], "sos_ack", event="sos")
+                    log_event(device_id, "sos_button", detail or "SOS button pressed")
+                else:
+                    await respond_to_device_event(device_id, event, detail)
             elif msg_type == "chat" or data.get("message"):
                 message = str(data.get("message", ""))[:500]
                 reply, track, mode = await make_ai_reply(message)
@@ -465,6 +757,8 @@ async def device_ws(ws: WebSocket, device_id: str):
                 )
                 log_event(device_id, "device_chat", message)
             elif msg_type == "sensor":
+                if "latitude" in data or "gps_fix" in data:
+                    store_location(device_id, data)
                 log_event(device_id, "sensor", json.dumps(data)[:900])
             elif msg_type == "routine_complete":
                 log_event(device_id, "routine_complete", str(data.get("routine_id", "")))
