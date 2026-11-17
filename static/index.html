@@ -22,7 +22,18 @@ button.alt{background:#eeeafb;color:#46388f}button.danger{background:#a93345}
 .msg.me{background:#e5f3ec;text-align:right}.chatrow{display:flex;gap:8px;margin-top:10px}
 .chatrow input{flex:1}.small{font-size:12px;color:#687083}
 @media(max-width:700px){body{padding:12px}.grid{grid-template-columns:1fr}.formgrid{grid-template-columns:1fr 1fr}.formgrid>*:first-child{grid-column:1/-1}}
-</style></head><body><main class="wrap">
+
+.login-screen{position:fixed;inset:0;background:#f4f6fb;z-index:1000;display:grid;place-items:center;padding:20px}
+.login-card{background:white;width:min(420px,100%);padding:26px;border-radius:18px;box-shadow:0 10px 40px #1b245020}
+.login-card h2{margin-top:0}.login-error{color:#a93345;min-height:20px;font-size:13px}
+body.locked{overflow:hidden}
+</style></head><body class="locked">
+<div id="loginScreen" class="login-screen"><form class="login-card" onsubmit="parentLogin(event)">
+<h2>🔐 Parent sign in</h2><p class="muted">Enter the Parent Dashboard Token configured in your Sara AI Render environment.</p>
+<label for="parentToken">Parent dashboard token</label><input id="parentToken" type="password" autocomplete="current-password" required>
+<button type="submit" style="width:100%;margin-top:12px">Sign in securely</button><p id="loginError" class="login-error"></p>
+</form></div>
+<main class="wrap">
 <header class="hero"><h1>✨ Sara AI</h1><div>Parent routine dashboard</div>
 <p class="muted">Set your child's routine. Sara's backend checks the time and sends the selected local MP3 instruction to the ESP32.</p></header>
 <section class="grid">
@@ -57,7 +68,13 @@ button.alt{background:#eeeafb;color:#46388f}button.danger{background:#a93345}
 </main><script>
 const id='ESP32_001';const dayNames=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function api(url,opts={}){const r=await fetch(url,{headers:{'Content-Type':'application/json',...(opts.headers||{})},...opts});if(!r.ok)throw new Error((await r.text())||r.statusText);return r.json()}
+async function api(url,opts={}){const r=await fetch(url,{credentials:'same-origin',...opts,headers:{'Content-Type':'application/json',...(opts.headers||{})}});if(r.status===401){showLogin('Your parent session expired. Please sign in again.');throw new Error('Parent authorization required')}if(!r.ok)throw new Error((await r.text())||r.statusText);return r.json()}
+function showLogin(message=''){document.getElementById('loginScreen').style.display='grid';document.body.classList.add('locked');document.getElementById('loginError').textContent=message}
+function hideLogin(){document.getElementById('loginScreen').style.display='none';document.body.classList.remove('locked')}
+async function parentLogin(e){e.preventDefault();const token=document.getElementById('parentToken').value;const error=document.getElementById('loginError');error.textContent='Signing in…';try{const r=await fetch('/api/v1/parent/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});const data=await r.json();if(!r.ok)throw new Error(data.detail||'Sign in failed');document.getElementById('parentToken').value='';hideLogin();startDashboard()}catch(err){error.textContent=err.message}}
+async function checkParentSession(){try{const r=await fetch('/api/v1/parent/session',{credentials:'same-origin'});const j=await r.json();if(j.authenticated){hideLogin();startDashboard()}else showLogin(j.reason==='Parent dashboard token is not configured on the server'?'Configure PARENT_DASHBOARD_TOKEN in Render first.':'')}catch(e){showLogin('Cannot reach Sara AI backend. Refresh the page to retry.')}}
+async function logoutParent(){try{await fetch('/api/v1/parent/logout',{method:'POST',credentials:'same-origin'})}finally{showLogin('You have signed out.')}}
+
 function addMsg(t,me=false){const d=document.createElement('div');d.className='msg'+(me?' me':'');d.textContent=t;const f=document.getElementById('feed');f.appendChild(d);f.scrollTop=f.scrollHeight}
 async function sendChat(){const i=document.getElementById('message'),m=i.value.trim();if(!m)return;i.value='';addMsg(m,true);try{const j=await api('/api/v1/chat',{method:'POST',body:JSON.stringify({message:m,device_id:id})});addMsg(j.reply+' (MP3 track '+j.track+')');}catch(e){addMsg('Could not reach Sara backend. '+e.message)}}
 async function refreshStatus(){try{const j=await api('/api/v1/status/'+id);document.getElementById('status').textContent=j.connected?'Connected':'Waiting for wearable';document.getElementById('detail').textContent='Device: '+id+' · Timezone: '+j.timezone+(j.last_seen?' · Last event: '+j.last_seen:'')}catch(e){document.getElementById('status').textContent='Server unavailable'}}
@@ -70,5 +87,5 @@ async function editRoutine(id){const rows=await api('/api/v1/routines');const r=
 async function toggleRoutine(id,enabled){const rows=await api('/api/v1/routines');const r=rows.find(x=>x.id===id);if(!r)return;await api('/api/v1/routines/'+id,{method:'PUT',body:JSON.stringify({...r,enabled})});loadRoutines()}
 async function deleteRoutine(id){if(!confirm('Delete this routine?'))return;await api('/api/v1/routines/'+id,{method:'DELETE'});loadRoutines()}
 async function refreshEvents(){try{const rows=await api('/api/v1/events?limit=30');document.getElementById('events').innerHTML=rows.map(e=>`<div class="msg"><b>${esc(e.event)}</b><br>${esc(e.detail)}<div class="small">${esc(e.created_at)}</div></div>`).join('')||'No activity yet'}catch(e){document.getElementById('events').textContent=e.message}}
-loadRoutines();refreshStatus();refreshEvents();setInterval(refreshStatus,10000);setInterval(refreshEvents,15000);
+let dashboardStarted=false;function startDashboard(){if(dashboardStarted)return;dashboardStarted=true;loadRoutines();refreshStatus();refreshEvents();setInterval(refreshStatus,10000);setInterval(refreshEvents,15000)}checkParentSession();
 </script></body></html>
