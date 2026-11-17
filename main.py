@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Header
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Header, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -151,11 +151,23 @@ async def flush_pending(device_id: str, ws: WebSocket):
 
 
 
-def require_parent(x_parent_token: str | None):
+PARENT_SESSION_COOKIE = "sara_parent_session"
+PARENT_SESSION_MAX_AGE = 12 * 60 * 60
+
+
+def require_parent(request: Request, x_parent_token: str | None = None):
+    """Accept a same-origin HttpOnly parent session, or a legacy explicit header."""
     if not PARENT_DASHBOARD_TOKEN:
         raise HTTPException(503, "Parent dashboard token is not configured on the server")
-    if not x_parent_token or not secrets.compare_digest(x_parent_token, PARENT_DASHBOARD_TOKEN):
+    supplied = x_parent_token or request.cookies.get(PARENT_SESSION_COOKIE, "")
+    if not supplied or not secrets.compare_digest(supplied, PARENT_DASHBOARD_TOKEN):
         raise HTTPException(401, "Parent authorization required")
+
+
+class ParentLoginRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=500)
+
+
 
 
 def store_location(device_id: str, data: dict[str, Any]):
@@ -518,6 +530,43 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Sara AI", version="4.0.0", lifespan=lifespan)
 
 
+@app.post("/api/v1/parent/login")
+def parent_login(req: ParentLoginRequest, response: Response):
+    if not PARENT_DASHBOARD_TOKEN:
+        raise HTTPException(503, "Parent dashboard token is not configured on the server")
+    if not secrets.compare_digest(req.token, PARENT_DASHBOARD_TOKEN):
+        raise HTTPException(401, "Invalid parent token")
+    # Render serves the dashboard over HTTPS. HttpOnly prevents page JavaScript
+    # from reading the credential; SameSite=Strict limits cross-site cookie use.
+    response.set_cookie(
+        key=PARENT_SESSION_COOKIE,
+        value=PARENT_DASHBOARD_TOKEN,
+        max_age=PARENT_SESSION_MAX_AGE,
+        httponly=True,
+        secure=True,
+        samesite="strict",
+        path="/api/v1",
+    )
+    return {"ok": True, "expires_in": PARENT_SESSION_MAX_AGE}
+
+
+@app.post("/api/v1/parent/logout")
+def parent_logout(response: Response):
+    response.delete_cookie(PARENT_SESSION_COOKIE, path="/api/v1", secure=True, httponly=True, samesite="strict")
+    return {"ok": True}
+
+
+@app.get("/api/v1/parent/session")
+def parent_session(request: Request):
+    try:
+        require_parent(request)
+        return {"authenticated": True}
+    except HTTPException as exc:
+        if exc.status_code in (401, 503):
+            return {"authenticated": False, "reason": exc.detail}
+        raise
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=500)
     device_id: str = DEVICE_ID
@@ -581,7 +630,8 @@ def status(device_id: str):
 
 
 @app.get("/api/v1/routines")
-def get_routines():
+def get_routines(request: Request, x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
     with db() as con:
         rows = con.execute("SELECT * FROM routines ORDER BY at_time,id").fetchall()
     return [{
@@ -592,7 +642,8 @@ def get_routines():
 
 
 @app.post("/api/v1/routines")
-def create_routine(req: RoutineRequest):
+def create_routine(req: RoutineRequest, request: Request, x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
     if any(day not in range(7) for day in req.days):
         raise HTTPException(400, "Days must use 0=Monday through 6=Sunday")
     with db() as con:
@@ -608,7 +659,8 @@ def create_routine(req: RoutineRequest):
 
 
 @app.put("/api/v1/routines/{routine_id}")
-def update_routine(routine_id: int, req: RoutineRequest):
+def update_routine(routine_id: int, req: RoutineRequest, request: Request, x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
     if any(day not in range(7) for day in req.days):
         raise HTTPException(400, "Days must use 0=Monday through 6=Sunday")
     with db() as con:
@@ -625,7 +677,8 @@ def update_routine(routine_id: int, req: RoutineRequest):
 
 
 @app.delete("/api/v1/routines/{routine_id}")
-def delete_routine(routine_id: int):
+def delete_routine(routine_id: int, request: Request, x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
     with db() as con:
         cur = con.execute("DELETE FROM routines WHERE id=?", (routine_id,))
         con.commit()
@@ -635,8 +688,8 @@ def delete_routine(routine_id: int):
 
 
 @app.get("/api/v1/events")
-def get_events(limit: int = 30, x_parent_token: str | None = Header(default=None)):
-    require_parent(x_parent_token)
+def get_events(request: Request, limit: int = 30, x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
     limit = max(1, min(limit, 100))
     with db() as con:
         rows = con.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
@@ -645,8 +698,8 @@ def get_events(limit: int = 30, x_parent_token: str | None = Header(default=None
 
 
 @app.get("/api/v1/parent/safety")
-def parent_safety(x_parent_token: str | None = Header(default=None)):
-    require_parent(x_parent_token)
+def parent_safety(request: Request, x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
     location = current_location(DEVICE_ID)
     with db() as con:
         alerts = con.execute("SELECT alert_id,device_id,detail,latitude,longitude,location_available,location_is_last_known,created_at FROM sos_alerts ORDER BY created_at DESC LIMIT 20").fetchall()
@@ -666,8 +719,8 @@ def parent_safety(x_parent_token: str | None = Header(default=None)):
 
 
 @app.get("/api/v1/parent/location/history")
-def parent_location_history(limit: int = 100, x_parent_token: str | None = Header(default=None)):
-    require_parent(x_parent_token)
+def parent_location_history(request: Request, limit: int = 100, x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
     limit = max(1, min(limit, 500))
     with db() as con:
         rows = con.execute("SELECT latitude,longitude,satellites,gps_time,updated_at FROM location_history WHERE device_id=? ORDER BY id DESC LIMIT ?", (DEVICE_ID, limit)).fetchall()
@@ -675,8 +728,8 @@ def parent_location_history(limit: int = 100, x_parent_token: str | None = Heade
 
 
 @app.post("/api/v1/parent/notifications/test")
-async def parent_notification_test(x_parent_token: str | None = Header(default=None)):
-    require_parent(x_parent_token)
+async def parent_notification_test(request: Request, x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
     if not PARENT_PHONE_NUMBERS:
         raise HTTPException(503, "Set PARENT_PHONE_NUMBERS in the server environment")
     test_id = f"test-{int(datetime.now(timezone.utc).timestamp())}"
@@ -696,7 +749,8 @@ async def parent_notification_test(x_parent_token: str | None = Header(default=N
 
 
 @app.post("/api/v1/chat")
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, request: Request, x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
     reply, track, mode = await make_ai_reply(req.message)
     delivered = await send_voice_response(req.device_id, reply, track, "dashboard_chat", mode=mode)
     log_event(req.device_id, "dashboard_chat", req.message)
