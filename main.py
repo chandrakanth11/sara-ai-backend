@@ -76,6 +76,12 @@ def init_db():
         con.execute("""CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
             event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS device_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
+            level TEXT NOT NULL DEFAULT 'INFO', message TEXT NOT NULL,
+            created_at TEXT NOT NULL)""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_events_device_created ON events(device_id, created_at)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_device_logs_device_created ON device_logs(device_id, created_at)")
         con.execute("""CREATE TABLE IF NOT EXISTS locations (
             device_id TEXT PRIMARY KEY, latitude REAL, longitude REAL,
             gps_fix INTEGER NOT NULL DEFAULT 0, satellites INTEGER,
@@ -687,12 +693,58 @@ def delete_routine(routine_id: int, request: Request, x_parent_token: str | None
     return {"ok": True}
 
 
+def _date_bounds(from_date: str | None, to_date: str | None):
+    """Convert inclusive dashboard-local dates into UTC ISO timestamp bounds."""
+    start = end = None
+    try:
+        if from_date:
+            local_start = datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=TIMEZONE)
+            start = local_start.astimezone(timezone.utc).isoformat()
+        if to_date:
+            local_end = datetime.strptime(to_date, "%Y-%m-%d").replace(tzinfo=TIMEZONE)                .replace(hour=23, minute=59, second=59, microsecond=999999)
+            end = local_end.astimezone(timezone.utc).isoformat()
+    except ValueError:
+        raise HTTPException(400, "Dates must use YYYY-MM-DD")
+    return start, end
+
+
 @app.get("/api/v1/events")
-def get_events(request: Request, limit: int = 30, x_parent_token: str | None = Header(default=None)):
+def get_events(request: Request, limit: int = 100, event: str | None = None,
+               from_date: str | None = None, to_date: str | None = None,
+               x_parent_token: str | None = Header(default=None)):
     require_parent(request, x_parent_token)
-    limit = max(1, min(limit, 100))
+    limit = max(1, min(limit, 1000))
+    start, end = _date_bounds(from_date, to_date)
+    clauses, params = ["device_id=?"], [DEVICE_ID]
+    if event:
+        clauses.append("event=?"); params.append(event[:50])
+    if start:
+        clauses.append("created_at>=?"); params.append(start)
+    if end:
+        clauses.append("created_at<=?"); params.append(end)
+    params.append(limit)
     with db() as con:
-        rows = con.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        rows = con.execute(f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?", params).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/v1/device-logs")
+def get_device_logs(request: Request, limit: int = 500, level: str | None = None,
+                    from_date: str | None = None, to_date: str | None = None,
+                    x_parent_token: str | None = Header(default=None)):
+    require_parent(request, x_parent_token)
+    limit = max(1, min(limit, 5000))
+    start, end = _date_bounds(from_date, to_date)
+    clauses, params = ["device_id=?"], [DEVICE_ID]
+    if level and level.upper() in ("INFO", "WARN", "ERROR", "DEBUG"):
+        clauses.append("level=?"); params.append(level.upper())
+    if start:
+        clauses.append("created_at>=?"); params.append(start)
+    if end:
+        clauses.append("created_at<=?"); params.append(end)
+    params.append(limit)
+    with db() as con:
+        rows = con.execute(f"SELECT * FROM device_logs WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?", params).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -810,6 +862,21 @@ async def device_ws(ws: WebSocket, device_id: str):
             except json.JSONDecodeError:
                 data = {"type": "chat", "message": raw}
             msg_type = data.get("type", "")
+
+            if msg_type in ("device_log", "serial_log"):
+                # Logs arrive only after the authenticated device WebSocket is established.
+                level = str(data.get("level", "INFO")).upper()[:10]
+                if level not in ("INFO", "WARN", "ERROR", "DEBUG"):
+                    level = "INFO"
+                message = str(data.get("message", data.get("line", "")))[:500]
+                if message.strip():
+                    with db() as con:
+                        con.execute(
+                            "INSERT INTO device_logs(device_id,level,message,created_at) VALUES(?,?,?,?)",
+                            (device_id, level, message, datetime.now(timezone.utc).isoformat()),
+                        )
+                        con.commit()
+                continue
 
             if msg_type in ("device_event", "event"):
                 event = str(data.get("event", "event"))[:50]
