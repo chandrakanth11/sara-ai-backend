@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: sara-ai-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: DEVICE_ID
+        value: ESP32_001
+      - key: DEVICE_AUTH_TOKEN
+        sync: false
+      - key: SARA_TIMEZONE
+        value: Asia/Kolkata
+      - key: PARENT_DASHBOARD_TOKEN
+        sync: false
+      - key: SARA_TTS_MODEL
+        value: gemini-3.8-flash-tts
+      - key: SARA_TTS_VOICE
+        value: Kore
