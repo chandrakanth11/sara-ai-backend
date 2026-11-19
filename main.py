@@ -105,6 +105,31 @@ def init_db():
         sos_columns = {row[1] for row in con.execute("PRAGMA table_info(sos_alerts)").fetchall()}
         if "location_is_last_known" not in sos_columns:
             con.execute("ALTER TABLE sos_alerts ADD COLUMN location_is_last_known INTEGER NOT NULL DEFAULT 0")
+
+        # Additive account, device-ownership and one-time pairing tables.
+        con.execute("""CREATE TABLE IF NOT EXISTS parent_accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            password_hash TEXT NOT NULL,
+            display_name TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS parent_account_sessions (
+            token_hash TEXT PRIMARY KEY, parent_id INTEGER NOT NULL,
+            expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
+            FOREIGN KEY(parent_id) REFERENCES parent_accounts(id))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS registered_devices (
+            device_id TEXT PRIMARY KEY, owner_parent_id INTEGER,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(owner_parent_id) REFERENCES parent_accounts(id))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS device_pairing_codes (
+            code_hash TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+            expires_at TEXT NOT NULL, used_at TEXT,
+            created_at TEXT NOT NULL)""")
+        # Register the firmware's existing device ID without changing its firmware.
+        con.execute(
+            "INSERT OR IGNORE INTO registered_devices(device_id,owner_parent_id,created_at) VALUES(?,NULL,?)",
+            (DEVICE_ID, datetime.now(timezone.utc).isoformat()),
+        )
         con.commit()
 
 
@@ -533,7 +558,7 @@ async def lifespan(app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Sara AI", version="4.0.0", lifespan=lifespan)
+app = FastAPI(title="Sara AI", version="4.1.0", lifespan=lifespan)
 
 
 @app.post("/api/v1/parent/login")
@@ -573,6 +598,393 @@ def parent_session(request: Request):
         raise
 
 
+# ---------------------------------------------------------------------------
+# Separate parent accounts. The legacy PARENT_DASHBOARD_TOKEN login above
+# remains the CEO/admin master login and is intentionally not removed.
+# ---------------------------------------------------------------------------
+ACCOUNT_COOKIE = "sara_account_session"
+ACCOUNT_SESSION_HOURS = 24 * 7
+PBKDF2_ITERATIONS = 310_000
+
+
+class ParentRegisterRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
+    password: str = Field(min_length=10, max_length=128)
+    display_name: str = Field(default="", max_length=80)
+
+
+class ParentAccountLoginRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class PairDeviceRequest(BaseModel):
+    pairing_code: str = Field(min_length=6, max_length=80)
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _password_hash(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = __import__("hashlib").pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def _password_verify(password: str, encoded: str) -> bool:
+    try:
+        algorithm, rounds, salt_hex, digest_hex = encoded.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        digest = __import__("hashlib").pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(rounds)
+        )
+        return secrets.compare_digest(digest.hex(), digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def _token_digest(token: str) -> str:
+    return __import__("hashlib").sha256(token.encode("utf-8")).hexdigest()
+
+
+def _account_actor(request: Request):
+    token = request.cookies.get(ACCOUNT_COOKIE, "")
+    if not token:
+        raise HTTPException(401, "Parent account sign-in required")
+    now = _utc_now().isoformat()
+    with db() as con:
+        row = con.execute("""
+            SELECT a.id,a.username,a.display_name,s.expires_at
+            FROM parent_account_sessions s
+            JOIN parent_accounts a ON a.id=s.parent_id
+            WHERE s.token_hash=? AND s.expires_at>?
+        """, (_token_digest(token), now)).fetchone()
+    if not row:
+        raise HTTPException(401, "Parent session expired. Sign in again.")
+    return dict(row)
+
+
+def _parent_device_ids(parent_id: int) -> list[str]:
+    with db() as con:
+        rows = con.execute(
+            "SELECT device_id FROM registered_devices WHERE owner_parent_id=? ORDER BY device_id",
+            (parent_id,),
+        ).fetchall()
+    return [r["device_id"] for r in rows]
+
+
+def _owned_device(parent_id: int, device_id: str):
+    with db() as con:
+        row = con.execute(
+            "SELECT device_id FROM registered_devices WHERE device_id=? AND owner_parent_id=?",
+            (device_id, parent_id),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Device is not linked to this parent account")
+    return device_id
+
+
+@app.post("/api/v1/parent/register")
+def parent_account_register(req: ParentRegisterRequest):
+    username = req.username.strip()
+    if len(username) < 3:
+        raise HTTPException(400, "Username must contain at least 3 characters")
+    now = _utc_now().isoformat()
+    try:
+        with db() as con:
+            cur = con.execute(
+                "INSERT INTO parent_accounts(username,password_hash,display_name,created_at) VALUES(?,?,?,?)",
+                (username, _password_hash(req.password), req.display_name.strip(), now),
+            )
+            con.commit()
+            parent_id = cur.lastrowid
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "That username is already registered")
+    return {"ok": True, "parent_id": parent_id, "message": "Account created. Sign in, then link your device using its one-time pairing code."}
+
+
+@app.post("/api/v1/parent/account/login")
+def parent_account_login(req: ParentAccountLoginRequest, request: Request, response: Response):
+    with db() as con:
+        row = con.execute(
+            "SELECT id,password_hash FROM parent_accounts WHERE username=? COLLATE NOCASE",
+            (req.username.strip(),),
+        ).fetchone()
+    if not row or not _password_verify(req.password, row["password_hash"]):
+        raise HTTPException(401, "Incorrect username or password")
+    raw_token = secrets.token_urlsafe(40)
+    now = _utc_now()
+    expires = now + __import__("datetime").timedelta(hours=ACCOUNT_SESSION_HOURS)
+    with db() as con:
+        con.execute(
+            "INSERT INTO parent_account_sessions(token_hash,parent_id,expires_at,created_at) VALUES(?,?,?,?)",
+            (_token_digest(raw_token), row["id"], expires.isoformat(), now.isoformat()),
+        )
+        con.commit()
+    response.set_cookie(
+        key=ACCOUNT_COOKIE, value=raw_token, max_age=ACCOUNT_SESSION_HOURS*3600,
+        httponly=True, secure=(request.url.scheme == "https"), samesite="strict", path="/api/v1",
+    )
+    return {"ok": True, "expires_in": ACCOUNT_SESSION_HOURS*3600}
+
+
+@app.post("/api/v1/parent/account/logout")
+def parent_account_logout(request: Request, response: Response):
+    token = request.cookies.get(ACCOUNT_COOKIE, "")
+    if token:
+        with db() as con:
+            con.execute("DELETE FROM parent_account_sessions WHERE token_hash=?", (_token_digest(token),))
+            con.commit()
+    response.delete_cookie(ACCOUNT_COOKIE, path="/api/v1", secure=(request.url.scheme == "https"), httponly=True, samesite="strict")
+    return {"ok": True}
+
+
+@app.get("/api/v1/parent/account/session")
+def parent_account_session(request: Request):
+    try:
+        actor = _account_actor(request)
+        return {"authenticated": True, "username": actor["username"], "display_name": actor["display_name"]}
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            return {"authenticated": False, "reason": exc.detail}
+        raise
+
+
+@app.post("/api/v1/parent/devices/pair")
+def parent_pair_device(req: PairDeviceRequest, request: Request):
+    actor = _account_actor(request)
+    code = req.pairing_code.strip().upper()
+    code_hash = _token_digest(code)
+    now = _utc_now().isoformat()
+    with db() as con:
+        row = con.execute(
+            "SELECT device_id,expires_at,used_at FROM device_pairing_codes WHERE code_hash=?",
+            (code_hash,),
+        ).fetchone()
+        if not row or row["used_at"] or row["expires_at"] <= now:
+            raise HTTPException(400, "Pairing code is invalid, expired, or already used")
+        device = con.execute(
+            "SELECT owner_parent_id FROM registered_devices WHERE device_id=?",
+            (row["device_id"],),
+        ).fetchone()
+        if not device:
+            raise HTTPException(404, "Device is not registered by the administrator")
+        if device["owner_parent_id"] is not None:
+            raise HTTPException(409, "This device is already linked to a parent account")
+        con.execute(
+            "UPDATE registered_devices SET owner_parent_id=? WHERE device_id=? AND owner_parent_id IS NULL",
+            (actor["id"], row["device_id"]),
+        )
+        con.execute("UPDATE device_pairing_codes SET used_at=? WHERE code_hash=?", (now, code_hash))
+        con.commit()
+    return {"ok": True, "device_id": row["device_id"], "message": "Device linked successfully."}
+
+
+@app.get("/api/v1/parent/devices")
+def parent_account_devices(request: Request):
+    actor = _account_actor(request)
+    ids = _parent_device_ids(actor["id"])
+    result = []
+    for device_id in ids:
+        loc = current_location(device_id)
+        with db() as con:
+            last = con.execute(
+                "SELECT created_at FROM events WHERE device_id=? ORDER BY id DESC LIMIT 1",
+                (device_id,),
+            ).fetchone()
+            sos_count = con.execute(
+                "SELECT COUNT(*) AS n FROM sos_alerts WHERE device_id=?",
+                (device_id,),
+            ).fetchone()["n"]
+        result.append({
+            "device_id": device_id, "connected": device_id in clients,
+            "last_seen": last["created_at"] if last else None,
+            "location": loc, "sos_count": sos_count,
+        })
+    return result
+
+
+@app.get("/api/v1/parent/devices/{device_id}/location")
+def parent_device_location(device_id: str, request: Request):
+    actor = _account_actor(request)
+    _owned_device(actor["id"], device_id)
+    return current_location(device_id)
+
+
+@app.get("/api/v1/parent/devices/{device_id}/location/history")
+def parent_device_location_history(device_id: str, request: Request, limit: int = 100):
+    actor = _account_actor(request)
+    _owned_device(actor["id"], device_id)
+    limit = max(1, min(limit, 500))
+    with db() as con:
+        rows = con.execute(
+            "SELECT latitude,longitude,satellites,gps_time,updated_at FROM location_history WHERE device_id=? ORDER BY id DESC LIMIT ?",
+            (device_id, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/parent/devices/{device_id}/activity")
+def parent_device_activity(device_id: str, request: Request, limit: int = 100):
+    actor = _account_actor(request)
+    _owned_device(actor["id"], device_id)
+    limit = max(1, min(limit, 500))
+    with db() as con:
+        rows = con.execute(
+            "SELECT id,device_id,event,detail,created_at FROM events WHERE device_id=? ORDER BY id DESC LIMIT ?",
+            (device_id, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/parent/devices/{device_id}/sos")
+def parent_device_sos(device_id: str, request: Request, limit: int = 50):
+    actor = _account_actor(request)
+    _owned_device(actor["id"], device_id)
+    limit = max(1, min(limit, 200))
+    with db() as con:
+        rows = con.execute(
+            "SELECT alert_id,device_id,detail,latitude,longitude,location_available,location_is_last_known,created_at FROM sos_alerts WHERE device_id=? ORDER BY created_at DESC LIMIT ?",
+            (device_id, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/admin/devices")
+def admin_devices(request: Request):
+    require_parent(request)
+    with db() as con:
+        rows = con.execute("""
+            SELECT d.device_id,d.owner_parent_id,d.created_at,a.username AS owner_username
+            FROM registered_devices d LEFT JOIN parent_accounts a ON a.id=d.owner_parent_id
+            ORDER BY d.device_id
+        """).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/v1/admin/pairing-codes")
+def admin_create_pairing_code(request: Request, device_id: str = DEVICE_ID):
+    # Existing PARENT_DASHBOARD_TOKEN remains the CEO/admin master credential.
+    require_parent(request)
+    if not device_id or len(device_id) > 100:
+        raise HTTPException(400, "Invalid device ID")
+    now = _utc_now()
+    raw_code = secrets.token_urlsafe(9).replace("-", "").replace("_", "").upper()
+    expires = now + __import__("datetime").timedelta(minutes=30)
+    with db() as con:
+        con.execute(
+            "INSERT OR IGNORE INTO registered_devices(device_id,owner_parent_id,created_at) VALUES(?,NULL,?)",
+            (device_id, now.isoformat()),
+        )
+        owner = con.execute(
+            "SELECT owner_parent_id FROM registered_devices WHERE device_id=?", (device_id,)
+        ).fetchone()
+        if owner["owner_parent_id"] is not None:
+            raise HTTPException(409, "Device is already linked. Unlink it before issuing another code.")
+        con.execute(
+            "INSERT INTO device_pairing_codes(code_hash,device_id,expires_at,created_at) VALUES(?,?,?,?)",
+            (_token_digest(raw_code), device_id, expires.isoformat(), now.isoformat()),
+        )
+        con.commit()
+    return {"ok": True, "device_id": device_id, "pairing_code": raw_code, "expires_at": expires.isoformat(), "expires_in_minutes": 30}
+
+
+@app.get("/api/v1/admin/parents")
+def admin_parents(request: Request):
+    require_parent(request)
+    with db() as con:
+        rows = con.execute("""
+            SELECT a.id,a.username,a.display_name,a.created_at,
+                   COUNT(d.device_id) AS device_count
+            FROM parent_accounts a LEFT JOIN registered_devices d ON d.owner_parent_id=a.id
+            GROUP BY a.id ORDER BY a.id DESC
+        """).fetchall()
+    return [dict(r) for r in rows]
+
+
+
+
+@app.get("/api/v1/admin/overview")
+def admin_overview(request: Request):
+    require_parent(request)
+    with db() as con:
+        devices = con.execute("""
+            SELECT d.device_id,d.owner_parent_id,a.username AS owner_username
+            FROM registered_devices d LEFT JOIN parent_accounts a ON a.id=d.owner_parent_id
+            ORDER BY d.device_id
+        """).fetchall()
+    output = []
+    for d in devices:
+        device_id = d["device_id"]
+        with db() as con:
+            last = con.execute("SELECT created_at FROM events WHERE device_id=? ORDER BY id DESC LIMIT 1",(device_id,)).fetchone()
+            sos = con.execute("SELECT COUNT(*) AS n FROM sos_alerts WHERE device_id=?",(device_id,)).fetchone()["n"]
+        output.append({
+            "device_id": device_id, "owner_username": d["owner_username"],
+            "connected": device_id in clients,
+            "last_seen": last["created_at"] if last else None,
+            "location": current_location(device_id), "sos_count": sos,
+        })
+    return output
+
+
+@app.get("/api/v1/admin/devices/{device_id}/location")
+def admin_device_location(device_id: str, request: Request):
+    require_parent(request)
+    with db() as con:
+        exists = con.execute("SELECT 1 FROM registered_devices WHERE device_id=?", (device_id,)).fetchone()
+    if not exists:
+        raise HTTPException(404, "Unknown device")
+    return current_location(device_id)
+
+
+@app.get("/api/v1/admin/devices/{device_id}/location/history")
+def admin_device_location_history(device_id: str, request: Request, limit: int = 200):
+    require_parent(request)
+    limit = max(1, min(limit, 1000))
+    with db() as con:
+        rows = con.execute("SELECT * FROM location_history WHERE device_id=? ORDER BY id DESC LIMIT ?",(device_id,limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/admin/devices/{device_id}/activity")
+def admin_device_activity(device_id: str, request: Request, limit: int = 500):
+    require_parent(request)
+    limit = max(1, min(limit, 2000))
+    with db() as con:
+        rows = con.execute("SELECT * FROM events WHERE device_id=? ORDER BY id DESC LIMIT ?",(device_id,limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/admin/devices/{device_id}/logs")
+def admin_device_logs(device_id: str, request: Request, limit: int = 1000):
+    require_parent(request)
+    limit = max(1, min(limit, 5000))
+    with db() as con:
+        rows = con.execute("SELECT * FROM device_logs WHERE device_id=? ORDER BY id DESC LIMIT ?",(device_id,limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/admin/devices/{device_id}/sos")
+def admin_device_sos(device_id: str, request: Request, limit: int = 200):
+    require_parent(request)
+    limit = max(1, min(limit, 1000))
+    with db() as con:
+        rows = con.execute("SELECT * FROM sos_alerts WHERE device_id=? ORDER BY created_at DESC LIMIT ?",(device_id,limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/parent", response_class=HTMLResponse)
+def parent_portal():
+    path = os.path.join("static", "parent.html")
+    if not os.path.exists(path):
+        return HTMLResponse("<h1>SARA Guardian parent portal is not installed.</h1>", status_code=404)
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=500)
     device_id: str = DEVICE_ID
@@ -589,7 +1001,7 @@ class RoutineRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "Sara AI", "version": "4.0.0"}
+    return {"status": "ok", "service": "Sara AI", "version": "4.1.0"}
 
 
 @app.get("/", response_class=HTMLResponse)
