@@ -1,43 +1,32 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sara AI · Parent Dashboard</title>
+<title>SARA Guardian · AI Child Safety Command Center</title>
 <style>
-:root{font-family:Inter,system-ui,Arial,sans-serif;color:#20263a;background:#f4f6fb}
-*{box-sizing:border-box}body{margin:0;padding:24px}.wrap{max-width:1080px;margin:auto}
-.hero{background:linear-gradient(120deg,#51439b,#8975d2);color:white;padding:26px;border-radius:20px}
-.hero h1{margin:0 0 6px}.muted{color:#667085;font-size:13px}.hero .muted{color:#e5e0ff}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}
-.card{background:#fff;border-radius:16px;padding:18px;box-shadow:0 4px 18px #1b245010;margin-top:16px}
-.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.status{font-weight:700}
-input,select,textarea{font:inherit;padding:10px;border:1px solid #cbd0dc;border-radius:9px;width:100%}
-label{display:block;font-size:13px;font-weight:650;margin:9px 0 5px}
-button{border:0;border-radius:9px;padding:10px 14px;background:#5b4bb7;color:white;cursor:pointer}
-button.alt{background:#eeeafb;color:#46388f}button.danger{background:#a93345}
-.formgrid{display:grid;grid-template-columns:1fr 150px 110px;gap:10px}
-.days{display:flex;gap:9px;flex-wrap:wrap;margin:8px 0}.days label{font-weight:400;margin:0}
-.days input{width:auto}.routine{border:1px solid #e5e7ef;padding:12px;border-radius:12px;margin:9px 0}
-.routine strong{display:inline-block;min-width:110px}
-.feed{height:210px;overflow:auto;background:#f7f8fc;border-radius:10px;padding:10px}
-.msg{padding:9px 11px;margin:7px 0;border-radius:10px;background:#e9e6fa}
-.msg.me{background:#e5f3ec;text-align:right}.chatrow{display:flex;gap:8px;margin-top:10px}
-.chatrow input{flex:1}.small{font-size:12px;color:#687083}
-.history-toolbar{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;align-items:end}.history-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.history-tabs button.active{background:#34266f;color:#fff}.history-item{padding:10px;border-bottom:1px solid #e7e9f0;overflow-wrap:anywhere}.history-item:last-child{border-bottom:0}.history-time{font-size:11px;color:#687083}.history-message{white-space:pre-wrap;font-family:ui-monospace,Consolas,monospace;font-size:12px}.history-actions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
-@media(max-width:700px){.history-toolbar{grid-template-columns:1fr 1fr}}
-@media(max-width:700px){body{padding:12px}.grid{grid-template-columns:1fr}.formgrid{grid-template-columns:1fr 1fr}.formgrid>*:first-child{grid-column:1/-1}}
-
-.login-screen{position:fixed;inset:0;background:#f4f6fb;z-index:1000;display:grid;place-items:center;padding:20px}
-.login-card{background:white;width:min(420px,100%);padding:26px;border-radius:18px;box-shadow:0 10px 40px #1b245020}
-.login-card h2{margin-top:0}.login-error{color:#a93345;min-height:20px;font-size:13px}
-body.locked{overflow:hidden}
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
+:root{color-scheme:dark;--bg:#060914;--panel:#0c1424;--panel2:#101c30;--line:rgba(99,220,255,.16);--cyan:#55e6ff;--blue:#5d8cff;--violet:#a78bfa;--text:#eaf4ff;--muted:#8da3bd;--green:#50e3a4;--red:#ff6685;font-family:Manrope,Inter,system-ui,Arial,sans-serif;color:var(--text);background:var(--bg)}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;padding:28px 22px 48px;min-height:100vh;background:radial-gradient(ellipse at 12% 0%,rgba(29,107,160,.22),transparent 38%),radial-gradient(ellipse at 90% 12%,rgba(91,65,175,.2),transparent 34%),linear-gradient(145deg,#060914 0%,#080d1a 55%,#080b17 100%);background-attachment:fixed}.wrap{max-width:1180px;margin:auto}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.13;background-image:linear-gradient(rgba(87,220,255,.13) 1px,transparent 1px),linear-gradient(90deg,rgba(87,220,255,.13) 1px,transparent 1px);background-size:42px 42px;mask-image:linear-gradient(to bottom,black,transparent 78%)}
+.hero{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap;padding:30px 32px;border:1px solid rgba(85,230,255,.28);border-radius:24px;background:linear-gradient(115deg,rgba(13,35,58,.97),rgba(21,24,57,.96) 58%,rgba(37,24,73,.93));box-shadow:0 18px 70px rgba(0,0,0,.3),inset 0 1px rgba(255,255,255,.05)}
+.hero:after{content:"";position:absolute;width:340px;height:340px;right:-110px;top:-190px;border:1px solid rgba(85,230,255,.28);border-radius:50%;box-shadow:0 0 0 28px rgba(85,230,255,.035),0 0 0 58px rgba(85,230,255,.025),0 0 70px rgba(85,230,255,.12)}
+.hero h1{font-size:clamp(30px,5vw,48px);letter-spacing:-2px;margin:4px 0 2px;font-weight:800}.hero .brand-kicker{font:500 11px 'DM Mono',monospace;letter-spacing:2.5px;color:var(--cyan);text-transform:uppercase}.hero .hero-subtitle{color:#b9cce2;margin:5px 0 0;font-size:14px;max-width:680px}.hero .muted{color:#b9cce2}.hero-actions{position:relative;z-index:1;display:flex;align-items:center;gap:10px}.hero-mark{color:var(--cyan);font-size:13px;letter-spacing:1px;font-family:'DM Mono',monospace}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}.card{position:relative;background:linear-gradient(145deg,rgba(14,24,42,.96),rgba(10,17,31,.98));border:1px solid var(--line);border-radius:18px;padding:21px;margin-top:16px;box-shadow:0 12px 36px rgba(0,0,0,.18),inset 0 1px rgba(255,255,255,.025);backdrop-filter:blur(12px)}.card h2{margin:0 0 14px;font-size:16px;letter-spacing:.1px;color:#eff8ff}.card h2:before{content:"// ";font:500 12px 'DM Mono',monospace;color:var(--cyan)}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.status{font-weight:800;color:var(--green)}
+.muted,.small{color:var(--muted);font-size:13px}.small{font-size:11px;line-height:1.6}.hero .small{color:#b9cce2}
+input,select,textarea{font:inherit;color:var(--text);background:#080f1d;border:1px solid rgba(117,163,206,.26);border-radius:10px;padding:12px 13px;width:100%;outline:none;transition:border .2s,box-shadow .2s}input:focus,select:focus,textarea:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(85,230,255,.1)}input::placeholder{color:#657b96}input[type=checkbox]{accent-color:var(--cyan)}input[type=date],input[type=time]{color-scheme:dark}
+label{display:block;font-size:12px;font-weight:700;color:#b8cce2;margin:10px 0 6px;letter-spacing:.2px}
+button{border:1px solid rgba(85,230,255,.4);border-radius:10px;padding:10px 15px;background:linear-gradient(120deg,#087f9e,#315ec8);color:white;font:700 12px Manrope, sans-serif;letter-spacing:.2px;cursor:pointer;box-shadow:0 5px 18px rgba(0,125,180,.16);transition:transform .18s,filter .18s,border-color .18s}button:hover{transform:translateY(-1px);filter:brightness(1.12)}button.alt{background:rgba(23,39,64,.85);color:#bdefff;border-color:rgba(85,230,255,.22);box-shadow:none}button.danger{background:rgba(120,28,55,.7);border-color:rgba(255,102,133,.38);color:#ffd5df}.formgrid{display:grid;grid-template-columns:1fr 150px 130px;gap:10px}.days{display:flex;gap:12px;flex-wrap:wrap;margin:10px 0 15px}.days label{font-weight:500;margin:0;color:#a9bdd4}.days input{width:auto}.routine{border:1px solid rgba(85,230,255,.15);background:rgba(5,12,24,.5);padding:14px;border-radius:13px;margin:10px 0}.routine strong{display:inline-block;min-width:90px;color:var(--cyan);font-family:'DM Mono',monospace}.routine .small{font-family:'DM Mono',monospace}
+.feed{height:210px;overflow:auto;background:rgba(4,10,20,.72);border:1px solid rgba(85,230,255,.12);border-radius:12px;padding:11px}.msg{padding:10px 12px;margin:7px 0;border-radius:11px;background:rgba(38,100,135,.2);border:1px solid rgba(85,230,255,.13);color:#dff8ff}.msg.me{background:rgba(91,75,164,.22);border-color:rgba(167,139,250,.2);text-align:right}.chatrow{display:flex;gap:8px;margin-top:10px}.chatrow input{flex:1;min-width:120px}
+.history-toolbar{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;align-items:end}.history-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}.history-tabs button.active{background:linear-gradient(120deg,#087f9e,#315ec8);color:#fff;border-color:var(--cyan)}.history-item{padding:12px;border-bottom:1px solid rgba(85,230,255,.1);overflow-wrap:anywhere}.history-item:last-child{border-bottom:0}.history-time{font:11px 'DM Mono',monospace;color:#7f9ab7;margin-top:5px}.history-message{white-space:pre-wrap;font:12px 'DM Mono',monospace;color:#c3e9ff}.history-actions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.login-screen{position:fixed;inset:0;background:radial-gradient(ellipse at 50% 10%,rgba(27,103,143,.28),transparent 45%),#050914;z-index:1000;display:grid;place-items:center;padding:20px}.login-card{position:relative;background:linear-gradient(145deg,#101e32,#0a1221);border:1px solid rgba(85,230,255,.3);width:min(440px,100%);padding:30px;border-radius:22px;box-shadow:0 24px 90px rgba(0,0,0,.55),0 0 45px rgba(30,163,210,.08)}.login-card:before{content:"SARA GUARDIAN / SECURE ACCESS";display:block;font:11px 'DM Mono',monospace;letter-spacing:2px;color:var(--cyan);margin-bottom:17px}.login-card h2{margin:0 0 8px;font-size:24px}.login-error{color:#ff8da5;min-height:20px;font-size:13px}.login-card button{width:100%;margin-top:12px}body.locked{overflow:hidden}
+@media(max-width:700px){body{padding:14px 12px 32px}.hero{padding:22px 20px}.hero h1{letter-spacing:-1px}.grid{grid-template-columns:1fr}.formgrid{grid-template-columns:1fr 1fr}.formgrid>*:first-child{grid-column:1/-1}.history-toolbar{grid-template-columns:1fr 1fr}.history-toolbar>*:last-child{grid-column:1/-1}.card{padding:17px}.hero-actions{width:100%;justify-content:space-between}}
+@media(max-width:390px){.history-toolbar{grid-template-columns:1fr}.history-toolbar>*:last-child{grid-column:auto}}
 </style></head><body class="locked">
 <div id="loginScreen" class="login-screen"><form class="login-card" onsubmit="parentLogin(event)">
-<h2>🔐 Parent sign in</h2><p class="muted">Enter the Parent Dashboard Token configured in your Sara AI Render environment.</p>
+<h2>Secure parent access</h2><p class="muted">Sign in to the SARA Guardian command center. Your child's safety data is protected.</p>
 <label for="parentToken">Parent dashboard token</label><input id="parentToken" type="password" autocomplete="current-password" required>
 <button type="submit" style="width:100%;margin-top:12px">Sign in securely</button><p id="loginError" class="login-error"></p>
 </form></div>
 <main class="wrap">
-<header class="hero"><h1>✨ Sara AI</h1><div>Parent routine dashboard</div>
-<p class="muted">Set your child's routine. Sara's backend checks the time and sends the selected local MP3 instruction to the ESP32.</p></header>
+<header class="hero"><div><div class="brand-kicker">◈ SARA AI · CHILD SAFETY NETWORK</div><h1>SARA Guardian</h1><div class="hero-subtitle">AI-powered child safety &amp; emergency assistance</div><p class="hero-subtitle">A live command center for routines, wearable connectivity, voice interaction and device history.</p></div><div class="hero-actions"><span class="hero-mark">● SYSTEM READY</span><button class="alt" onclick="logoutParent()">Sign out ↗</button></div></header>
 <section class="grid">
 <article class="card"><h2>Wearable status</h2><p id="status" class="status">Checking…</p><p id="detail" class="muted">Device: ESP32_001</p><button class="alt" onclick="refreshStatus()">Refresh</button></article>
 <article class="card"><h2>How voice works</h2><p>Gemini creates a short response and selects a local MP3 track. The DFPlayer plays that track from the SD card. It does not speak newly generated text.</p><p class="small">Schedule timezone: Asia/Kolkata (IST). Keep the device connected to Wi-Fi for live delivery.</p></article>
@@ -67,7 +56,7 @@ body.locked{overflow:hidden}
 <article class="card"><h2>Device history</h2><p class="muted">Open the full history section below to review and share device activity and ESP32 Serial Monitor output.</p><button class="alt" onclick="refreshHistory()">Refresh history</button></article>
 </section>
 <section class="card" id="deviceHistory">
-<h2>📚 Device History & Share</h2>
+<h2>Device History &amp; Share</h2>
 <p class="muted">Review saved activity (DONE, SOS, voice, routines, connection events) and uploaded ESP32 Serial Monitor lines. Select a date range, then export or share the filtered records.</p>
 <div class="history-toolbar">
 <div><label for="historyFrom">From date</label><input type="date" id="historyFrom"></div>
