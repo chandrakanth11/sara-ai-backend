@@ -8,7 +8,10 @@ import io
 import secrets
 import hashlib
 import re
+import sys
+import time
 import httpx
+from array import array
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager, contextmanager
@@ -551,14 +554,14 @@ async def generate_sara_speech(text: str) -> bytes:
     return wav_buffer.getvalue()
 
 
-async def understand_audio(wav_bytes: bytes):
+async def understand_audio(wav_bytes: bytes, history: list[tuple[str, str]] | None = None):
     """Transcribe and respond to one short WAV recording using Gemini audio input."""
     fallback_text = "I couldn't hear that clearly. Please try saying it again."
     if not GEMINI_API_KEY or genai is None or types is None:
         return "", fallback_text, TRACKS["retry"], "fallback"
     try:
         # Reject malformed or oversized uploads before sending them to the model.
-        if len(wav_bytes) < 1000 or len(wav_bytes) > 90000:
+        if len(wav_bytes) < 1000 or len(wav_bytes) > 140000:
             return "", fallback_text, TRACKS["retry"], "invalid_audio"
         with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
             if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
@@ -574,9 +577,14 @@ Use simple, warm English. Keep the reply under 20 words.
 Never ask for private information. If the child sounds unsafe or asks for help, advise them to find a trusted adult immediately.
 Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
 5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
-Return ONLY JSON in this exact shape:
+__HISTORY__Return ONLY JSON in this exact shape:
 {"transcript":"what the child said","reply":"Sara's short answer","track":7}
 If speech is unclear, transcript should be "" and use track 8."""
+        hist = ""
+        if history:
+            hist = "Recent conversation (oldest first, for follow-up questions only):\n" + "\n".join(
+                f"Child: {c}\nSara: {r}" for c, r in history) + "\n"
+        prompt = prompt.replace("__HISTORY__", hist)
         client = genai.Client(api_key=GEMINI_API_KEY)
         audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
         result = await asyncio.to_thread(
@@ -600,7 +608,7 @@ If speech is unclear, transcript should be "" and use track 8."""
 
 
 
-async def handle_child_transcript(device_id: str, transcript: str):
+async def handle_child_transcript(device_id: str, transcript: str, audio_reply: str = "", audio_track: int = 0):
     """Route an intentional child utterance to chat, learning, or a voluntary mood check-in."""
     clean = " ".join(str(transcript or "").lower().strip().split())[:300]
     settings = companion_settings(device_id)
@@ -651,13 +659,158 @@ async def handle_child_transcript(device_id: str, transcript: str):
 
     if not settings["conversation_enabled"]:
         return "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control"
-    reply, track, mode = await make_ai_reply(transcript or "Hello Sara")
+    if audio_reply:
+        reply, track, mode = audio_reply, (audio_track or TRACKS["encouragement"]), "gemini_audio"
+    else:
+        reply, track, mode = await make_ai_reply(transcript or "Hello Sara")
     # Never persist the raw transcript or recording.
     log_event(device_id, "companion_chat", f"response_mode={mode}")
     return reply, track, mode
 
+# ---------------------------------------------------------------------------
+# Spoken replies: Gemini TTS -> 16 kHz mono PCM -> paced binary WebSocket frames -> I2S amp on the wearable
+# ---------------------------------------------------------------------------
+TTS_RATE = 16000
+SPEECH_CHUNK = 2048                     # 64 ms of 16 kHz mono 16-bit audio
+SPEECH_LEAD_S = 0.25
+SPEECH_MAX_SECONDS = 20
+NO_SPEECH_SOURCES = {"sos_ack"}         # SOS audio is always the local MP3
+device_caps: dict[str, dict[str, Any]] = {}
+speech_tasks: dict[str, "asyncio.Task"] = {}
+speech_cache: dict[str, bytes] = {}
+# Short in-memory conversation context. Never written to the database or logs; expires after 10 minutes.
+convo_memory: dict[str, list[tuple[float, str, str]]] = {}
+
+
+def convo_get(device_id: str) -> list[tuple[str, str]]:
+    cutoff = time.time() - 600
+    items = [x for x in convo_memory.get(device_id, []) if x[0] >= cutoff][-3:]
+    convo_memory[device_id] = items
+    return [(c, r) for _, c, r in items]
+
+
+def convo_add(device_id: str, child: str, reply: str):
+    convo_memory.setdefault(device_id, []).append((time.time(), child[:200], reply[:240]))
+    convo_memory[device_id] = convo_memory[device_id][-3:]
+
+
+def wav_to_pcm16k(wav_bytes: bytes) -> bytes:
+    """Any PCM16 WAV -> mono 16 kHz signed 16-bit little-endian (pure Python; no audioop/numpy)."""
+    with wave.open(io.BytesIO(wav_bytes), "rb") as w:
+        channels, width, rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
+        raw = w.readframes(w.getnframes())
+    if width != 2:
+        raise ValueError("Only 16-bit WAV is supported")
+    a = array("h")
+    a.frombytes(raw[: len(raw) - (len(raw) % 2)])
+    if sys.byteorder == "big":
+        a.byteswap()
+    if channels > 1:
+        a = array("h", a[0::channels])
+    n = len(a)
+    if n == 0:
+        raise ValueError("Empty audio")
+    if rate != TTS_RATE:
+        out_len = int(n * TTS_RATE / rate)
+        step = rate / TTS_RATE
+        out = array("h", bytes(out_len * 2))
+        for i in range(out_len):
+            pos = i * step
+            i0 = int(pos)
+            i1 = i0 + 1 if i0 + 1 < n else i0
+            out[i] = int(a[i0] + (a[i1] - a[i0]) * (pos - i0))
+        a = out
+    lead = array("h", bytes(int(TTS_RATE * 0.08) * 2))      # 80 ms of silence avoids a start pop
+    a = lead + a
+    if len(a) > TTS_RATE * SPEECH_MAX_SECONDS:
+        a = a[: TTS_RATE * SPEECH_MAX_SECONDS]
+    if sys.byteorder == "big":
+        a.byteswap()
+    return a.tobytes()
+
+
+async def tts_pcm(text: str) -> bytes:
+    key = " ".join(str(text).split())[:240]
+    if key in speech_cache:
+        return speech_cache[key]
+    wav = await generate_sara_speech(key)
+    pcm = await asyncio.to_thread(wav_to_pcm16k, wav)
+    if len(speech_cache) >= 40:
+        speech_cache.pop(next(iter(speech_cache)))
+    speech_cache[key] = pcm
+    return pcm
+
+
+async def _speak(device_id: str, reply: str, track: int, source: str, extra: dict, previous):
+    if previous is not None:
+        try:
+            await previous
+        except BaseException:
+            pass
+    ws = None
+    started = False
+    try:
+        pcm = await tts_pcm(reply)
+        async with client_lock:
+            ws = clients.get(device_id)
+        if ws is None:
+            raise RuntimeError("device offline")
+        await ws.send_json({"type": "audio_start", "sample_rate": TTS_RATE, "bytes": len(pcm),
+                            "text": reply[:240], "source": source, **extra})
+        started = True
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        bytes_per_s = TTS_RATE * 2
+        sent = 0
+        while sent < len(pcm):
+            chunk = pcm[sent: sent + SPEECH_CHUNK]
+            delay = (t0 + sent / bytes_per_s - SPEECH_LEAD_S) - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await ws.send_bytes(chunk)
+            sent += len(chunk)
+        await ws.send_json({"type": "audio_end"})
+        log_event(device_id, "voice_reply", f"streamed {len(pcm)} bytes")
+    except asyncio.CancelledError:
+        if started and ws is not None:
+            try:
+                await ws.send_json({"type": "audio_stop"})
+            except Exception:
+                pass
+        raise
+    except Exception as exc:
+        log.warning("Speech streaming failed (%s); falling back to local MP3 track", type(exc).__name__)
+        await _send_track_response(device_id, reply, track, source, **extra)
+
+
+def start_speech(device_id: str, reply: str, track: int, source: str, extra: dict):
+    prev = speech_tasks.get(device_id)
+    if prev is not None and not prev.done():
+        prev.cancel()
+    else:
+        prev = None
+    speech_tasks[device_id] = asyncio.create_task(_speak(device_id, reply, track, source, extra, prev))
+
+
+def cancel_speech(device_id: str):
+    task = speech_tasks.get(device_id)
+    if task is not None and not task.done():
+        task.cancel()
+
+
 async def send_voice_response(device_id: str, reply: str, track: int, source: str, **extra):
-    """Send text and a local DFPlayer track command; no generated audio hardware required."""
+    """Speak the reply through the wearable's I2S speaker when it supports it; otherwise text + MP3 track."""
+    if device_caps.get(device_id, {}).get("i2s") and source not in NO_SPEECH_SOURCES and str(reply).strip():
+        async with client_lock:
+            online = device_id in clients
+        if online and GEMINI_API_KEY:
+            start_speech(device_id, reply, track, source, extra)
+            return True
+    return await _send_track_response(device_id, reply, track, source, **extra)
+
+
+async def _send_track_response(device_id: str, reply: str, track: int, source: str, **extra):
+    """Send text and a local DFPlayer track command (fallback / offline-compatible path)."""
     payload = {
         "type": "sara_action",
         "action": "play_track",
@@ -840,7 +993,7 @@ async def lifespan(app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Sara AI", version="4.3.0", lifespan=lifespan)
+app = FastAPI(title="Sara AI", version="4.4.0", lifespan=lifespan)
 
 
 class ChatRequest(BaseModel):
@@ -869,7 +1022,7 @@ class RoutineRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "Sara AI", "version": "4.3.0"}
+    return {"status": "ok", "service": "Sara AI", "version": "4.4.0"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1613,7 +1766,9 @@ async def device_ws(ws: WebSocket, device_id: str):
         return
     async with client_lock:
         clients[device_id] = ws
-    log_event(device_id, "device_online", "Authenticated WebSocket connected")
+    device_caps[device_id] = {"i2s": str(auth_data.get("audio", "")) == "i2s"}
+    log_event(device_id, "device_online",
+              "Authenticated WebSocket connected" + (" (spoken replies)" if device_caps[device_id]["i2s"] else ""))
     try:
         await ws.send_json({"type": "auth_ack", "device_id": device_id,
                             "server_epoch": int(datetime.now(timezone.utc).timestamp()),
@@ -1634,9 +1789,13 @@ async def device_ws(ws: WebSocket, device_id: str):
             if packet.get("bytes") is not None:
                 wav_bytes = packet["bytes"]
                 log.info("Received audio: %d bytes from %s", len(wav_bytes), device_id)
-                transcript, fallback_text, fallback_track, audio_mode = await understand_audio(wav_bytes)
+                cancel_speech(device_id)
+                transcript, fallback_text, fallback_track, audio_mode = await understand_audio(wav_bytes, convo_get(device_id))
                 if transcript:
-                    reply, track, mode = await handle_child_transcript(device_id, transcript)
+                    reply, track, mode = await handle_child_transcript(
+                        device_id, transcript, audio_reply=fallback_text, audio_track=fallback_track)
+                    if mode in ("gemini_audio", "gemini"):
+                        convo_add(device_id, transcript, reply)
                 else:
                     reply, track, mode = fallback_text, fallback_track, audio_mode
                 await send_voice_response(
@@ -1658,6 +1817,7 @@ async def device_ws(ws: WebSocket, device_id: str):
                 event = str(data.get("event", "event"))[:50]
                 detail = str(data.get("message", data.get("detail", "")))[:500]
                 if event == "sos":
+                    cancel_speech(device_id)
                     result = await create_sos_alert(device_id, data)
                     await ws.send_json({"type": "sos_ack", "event_id": str(data.get("alert_id") or ""), **result})
                     await send_voice_response(device_id, "Your SOS alert has been sent to the parent notification service. Please stay near a trusted adult.", TRACKS["sos"], "sos_ack", event="sos")
@@ -1744,6 +1904,8 @@ async def device_ws(ws: WebSocket, device_id: str):
                         )
                         con.commit()
                 await ws.send_json({"type": "routine_received_ack", "run_id": run_id})
+            elif msg_type == "audio_cancel":
+                cancel_speech(device_id)
             elif msg_type == "routine_played":
                 rid = int(data.get("routine_id") or 0)
                 sdate = str(data.get("scheduled_date") or "")[:10]
@@ -1832,9 +1994,11 @@ async def device_ws(ws: WebSocket, device_id: str):
     except Exception:
         log.exception("WebSocket error for %s", device_id)
     finally:
+        cancel_speech(device_id)
         async with client_lock:
             if clients.get(device_id) is ws:
                 clients.pop(device_id, None)
+                device_caps.pop(device_id, None)
         log_event(device_id, "device_offline", "WebSocket disconnected")
 
 

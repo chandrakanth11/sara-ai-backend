@@ -1,4 +1,4 @@
-# SARA AI V3 Phase 3 — device protocol (backend 4.3.0 + firmware V3)
+# SARA AI V3 Phase 3 — device protocol (backend 4.4.0 + firmware V3 voice)
 
 All frames use the authenticated WebSocket `/ws/voice/{device_id}`.
 
@@ -32,7 +32,18 @@ Trusted from NTP (`IST-5:30`), else backend `server_epoch`, else GPS date/time. 
 ## Parent dashboard
 Routine history now shows `Reminder played N/2`, `Started offline`, and `done offline, synced later`.
 
+## Spoken conversation (voice in, voice out)
+**Flow:** child speaks → ESP32 records (VAD, max 4 s, 8 kHz WAV) → binary WS frame → backend: Gemini hears + answers in one call → Gemini TTS → resampled to 16 kHz mono PCM → streamed back → MAX98357A amplifier speaks it.
+- Device advertises `"audio":"i2s"` inside `device_auth`. Without it (or if TTS fails) the backend falls back to `sara_action` text + local MP3 track.
+- Reply stream: `{"type":"audio_start","sample_rate":16000,"bytes":N,"text":"..."}`, then binary frames of 2048 bytes paced at real time (0.25 s lead), then `{"type":"audio_end"}`. `audio_stop` (server) and `audio_cancel` (device) interrupt.
+- Triggers: automatic listening after a routine reminder, or DONE when no routine is active. After each reply Sara listens again for a follow-up (max 4 turns); silence ends the conversation.
+- SOS cancels any speech on both sides. SOS audio stays the local MP3 (works with no network).
+- Parent switches (chat / learning / mood) still apply. Raw audio and transcripts are never stored; a 3-turn context is kept in server memory only and expires after 10 minutes.
+- Short replies are cached server-side to save latency and Gemini cost.
+
 ## Limits (not hidden)
+- Spoken replies need Wi-Fi and the Gemini API. Offline, reminders and SOS use the SD-card MP3s only.
+- Speech recognition quality depends on the MAX4466 analog mic and gain; expect misses in noise. An I2S MEMS mic (INMP441) would be a later upgrade.
 - No RTC: full power loss with no Wi-Fi and no GPS time pauses local scheduling. Routines due while powered off are not replayed.
 - If a new routine starts while another is active, the new one takes over.
 - An offline routine that expires without DONE is not reported to the backend.

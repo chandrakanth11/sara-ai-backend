@@ -17,6 +17,11 @@
   - OLED shows only child-facing text. GPS, sensors, IDs and Wi-Fi state go to the backend only.
   - No START button / GPIO33. No battery percentage.
 
+ VOICE (new): replies are SPOKEN. The backend streams Gemini speech as 16 kHz PCM; this sketch plays it
+ through a MAX98357A I2S amplifier + speaker (BCLK16, LRC17, DIN23). DFPlayer stays for reminders/SOS.
+ Talk: after a reminder, or press DONE when no routine is active. Sara keeps listening for follow-ups
+ (up to 4 turns) and stops when you stay quiet. SOS always interrupts.
+
  Known limits: no RTC. After a full power loss with no Wi-Fi AND no GPS time, local scheduling stays
  paused until a time source returns. Routines that were due while powered off are not replayed.
  If a new routine starts while another is still active, the new one takes over.
@@ -38,6 +43,10 @@
 #include <Adafruit_Sensor.h>
 #include <TinyGPSPlus.h>
 #include <DFRobotDFPlayerMini.h>
+#include <driver/i2s.h>
+#include <esp_idf_version.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/stream_buffer.h"
 #include "secrets.h"
 
 // ---------------- CONFIG ----------------
@@ -52,11 +61,13 @@ const int DF_BUSY=4;              // LOW while DFPlayer is playing
 const int MIC_PIN=34;
 const int SOS_PIN=27, DONE_PIN=32, LED_PIN=2;
 const int SOS_TRACK=32;
+const int I2S_BCLK=16, I2S_LRC=17, I2S_DIN=23;   // MAX98357A: BCLK, LRC(WS), DIN
+const i2s_port_t I2S_PORT=I2S_NUM_0;
+const uint16_t TTS_RATE=16000;                    // backend resamples all speech to 16 kHz mono
+const int MAX_TURNS=4;                            // follow-up listening turns per conversation
 
 // ---------------- TIMING ----------------
-const uint32_t SAMPLE_RATE=8000, RECORD_SECONDS=3;
-const size_t SAMPLE_COUNT=SAMPLE_RATE*RECORD_SECONDS;
-const size_t PCM_BYTES=SAMPLE_COUNT*sizeof(int16_t);
+const uint32_t SAMPLE_RATE=8000, MAX_RECORD_SECONDS=4;
 const uint32_t SAMPLE_PERIOD_US=1000000UL/SAMPLE_RATE;
 const unsigned long SENSOR_MS=250, GPS_UPLOAD_MS=15000, TELEMETRY_MS=20000, COMMAND_MS=20000;
 const unsigned long WIFI_RETRY_MS=10000;
@@ -87,7 +98,11 @@ unsigned long uiHoldUntil=0;
 String lastCommandText="", lastReply="Hello! I am Sara";
 char wsPath[48];
 uint32_t bootSalt=0;
-int16_t pcm[SAMPLE_COUNT];
+// Voice output / conversation state
+bool i2sOK=false; StreamBufferHandle_t audioSB=nullptr;
+volatile bool audioActive=false, audioEnding=false, speechDone=false, flushReq=false, flushDone=false;
+bool speaking=false, convoActive=false; int convoTurns=0; unsigned long convoDeadline=0, speakStart=0;
+const uint8_t volumePct=75;
 
 // Active routine occurrence (persisted)
 int32_t aRid=0; String aDate="", aTitle=""; int32_t aRun=0; int aTrack=2;
@@ -106,7 +121,7 @@ unsigned long lastSchedCheck=0;
 
 // ---------------- DISPLAY (child-facing only) ----------------
 String lastSig="";
-void showMsg(const String& a,const String& b="",unsigned long holdMs=8000) {
+void showMsg(const String& a,const String& b,unsigned long holdMs) {
   uiHoldUntil=millis()+holdMs;
   String sig=a+"|"+b; if(sig==lastSig) return; lastSig=sig;   // avoid redraw flicker
   if(!oledOK) return;
@@ -114,6 +129,8 @@ void showMsg(const String& a,const String& b="",unsigned long holdMs=8000) {
   oled.setCursor(0,0); oled.println("SARA AI"); oled.println("---------------------");
   oled.println(a); if(b.length()) oled.println(b); oled.display();
 }
+void showMsg(const String& a) { showMsg(a,"",8000); }
+void showMsg(const String& a,const String& b) { showMsg(a,b,8000); }
 void refreshDisplay() {
   if(millis()<uiHoldUntil || recording) return;
   if(aRid>0 && !aDone) showMsg("Task time!",aTitle.substring(0,40),1500);
@@ -253,7 +270,7 @@ void playReminder() {                       // hard cap: two plays per occurrenc
 }
 void startOccurrence(int32_t rid,const String& date,int32_t run,const String& title,const String& prompt,int track,bool local) {
   aRid=rid; aDate=date; aRun=run; aTitle=title.length()?title:prompt; aTrack=(track>=1&&track<=99)?track:2;
-  aPlays=1; aDone=false; aStart=(uint32_t)time(nullptr);
+  stopSpeaking(); aPlays=1; aDone=false; aStart=(uint32_t)time(nullptr);
   aSecondAt=clockTrusted?aStart+SECOND_PLAY_DELAY_S:0; aSecondMs=millis()+SECOND_PLAY_DELAY_S*1000UL;
   addKey(rid,date); saveActive();
   showMsg("Reminder:",(prompt.length()?prompt:aTitle).substring(0,60),15000);
@@ -296,7 +313,7 @@ void tickListening() {
   if(!listenPending || recording || millis()<listenReadyAt) return;
   if(dfBusy() && millis()<listenTimeoutAt) return;
   listenPending=false;
-  if(wsAuthenticated) captureAndUpload();
+  if(wsAuthenticated) startConversation();
   else showMsg("Offline mode","Press DONE when finished");
 }
 void onReminder(JsonDocument& d) {
@@ -325,28 +342,115 @@ void makeWavHeader(uint8_t* h,uint32_t dataBytes) {
   memcpy(h+20,&format,2); memcpy(h+22,&channels,2); memcpy(h+24,&rate,4); memcpy(h+28,&byteRate,4);
   memcpy(h+32,&align,2); memcpy(h+34,&bits,2); memcpy(h+36,"data",4); memcpy(h+40,&dataBytes,4);
 }
-bool recordMic() {
-  if(recording) return false; recording=true; showMsg("Listening...","Speak now",4500);
+// Records up to MAX_RECORD_SECONDS with simple voice-activity detection into ONE heap buffer
+// (WAV header + PCM). Returns the buffer (caller frees) or nullptr if no speech was heard.
+uint8_t* recordSpeech(size_t& totalBytes) {
+  totalBytes=0;
+  size_t maxFree=ESP.getMaxAllocHeap(), maxSamples=SAMPLE_RATE*MAX_RECORD_SECONDS;
+  if(maxFree<maxSamples*2+44+24000) maxSamples=(maxFree>30000)?(maxFree-24000-44)/2:0;
+  if(maxSamples<SAMPLE_RATE) { Serial.println("Low memory: cannot record"); return nullptr; }
+  uint8_t* wav=(uint8_t*)malloc(44+maxSamples*2); if(!wav) return nullptr;
+  int16_t* pcm=(int16_t*)(wav+44);
+  recording=true; showMsg("I am listening...","Speak to me",6000);
   uint32_t sum=0; for(int i=0;i<256;i++) { sum+=analogRead(MIC_PIN); delayMicroseconds(150); }
-  int dc=sum/256; uint32_t next=micros();
-  for(size_t i=0;i<SAMPLE_COUNT;i++) {
-    while((int32_t)(micros()-next)<0) delayMicroseconds(10);
-    int32_t v=(analogRead(MIC_PIN)-dc)*12; if(v>30000)v=30000; if(v<-30000)v=-30000;
-    pcm[i]=(int16_t)v; next+=SAMPLE_PERIOD_US;
+  int dc=sum/256, noisePk=0;
+  for(int i=0;i<256;i++) { int m=abs((int)analogRead(MIC_PIN)-dc); if(m>noisePk) noisePk=m; delayMicroseconds(150); }
+  int thresh=max(45,noisePk*3);
+  const size_t block=SAMPLE_RATE/10;                 // 100 ms blocks
+  const int NO_SPEECH_BLOCKS=25, END_QUIET_BLOCKS=8; // 2.5 s to start talking, 0.8 s of silence ends
+  uint32_t next=micros(); size_t n=0; bool spoke=false; int quiet=0, speechBlocks=0;
+  while(n+block<=maxSamples) {
+    int peak=0;
+    for(size_t i=0;i<block;i++) {
+      while((int32_t)(micros()-next)<0) delayMicroseconds(10);
+      int32_t raw=(int32_t)analogRead(MIC_PIN)-dc; int32_t v=raw*12; if(v>30000)v=30000; if(v<-30000)v=-30000;
+      pcm[n+i]=(int16_t)v; int m=abs(raw); if(m>peak) peak=m; next+=SAMPLE_PERIOD_US;
+    }
+    n+=block;
+    if(peak>thresh) { spoke=true; quiet=0; speechBlocks++; } else if(spoke) quiet++;
+    if(!spoke && n/block>=(size_t)NO_SPEECH_BLOCKS) break;
+    if(spoke && quiet>=END_QUIET_BLOCKS) break;
   }
-  recording=false; return true;
+  recording=false;
+  Serial.printf("Recorded %u samples, speech blocks=%d, thresh=%d\n",(unsigned)n,speechBlocks,thresh);
+  if(!spoke || speechBlocks<2) { free(wav); return nullptr; }
+  makeWavHeader(wav,(uint32_t)(n*2)); totalBytes=44+n*2; return wav;
 }
-bool uploadMicWav() {
-  if(!wsAuthenticated) { showMsg("Sara is ready"); return false; }
-  size_t total=44+PCM_BYTES; uint8_t* wav=(uint8_t*)malloc(total);
-  if(!wav) { Serial.println("WAV malloc failed"); return false; }
-  makeWavHeader(wav,PCM_BYTES); memcpy(wav+44,pcm,PCM_BYTES);
-  showMsg("Thinking...","",6000);
+bool listenOnce() {                                   // true if speech was captured and sent
+  if(!wsAuthenticated) { showMsg("I need Wi-Fi","to chat with you",5000); return false; }
+  size_t total=0; uint8_t* wav=recordSpeech(total);
+  if(!wav) { showMsg("I did not hear you","Press DONE to talk",5000); return false; }
+  showMsg("Thinking...","",10000);
   bool ok=ws.sendBIN(wav,total); free(wav);
-  Serial.printf("Voice upload: %s\n",ok?"sent":"failed");
+  Serial.printf("Voice upload: %s (%u bytes)\n",ok?"sent":"failed",(unsigned)total);
+  if(ok) convoDeadline=millis()+30000;
   return ok;
 }
-void captureAndUpload() { if(recordMic()) uploadMicWav(); }
+void startConversation() {
+  convoActive=true; convoTurns=0; convoDeadline=millis()+60000;
+  if(!listenOnce()) convoActive=false;
+}
+
+// ---------------- VOICE OUTPUT (I2S amplifier) ----------------
+void audioTask(void*) {
+  static uint8_t buf[1024]; static int16_t st[1024]; uint8_t carry=0; bool haveCarry=false;
+  for(;;) {
+    if(flushReq) {
+      while(xStreamBufferReceive(audioSB,buf,sizeof buf,0)>0) {}
+      haveCarry=false; i2s_zero_dma_buffer(I2S_PORT); flushReq=false; flushDone=true; continue;
+    }
+    size_t off=haveCarry?1:0; if(haveCarry) buf[0]=carry;
+    size_t n=xStreamBufferReceive(audioSB,buf+off,sizeof buf-off,pdMS_TO_TICKS(40));
+    n+=off; haveCarry=false;
+    if(n>=2) {
+      if(n&1) { carry=buf[n-1]; haveCarry=true; n--; }
+      int ns=n/2; int16_t* in=(int16_t*)buf;
+      for(int i=0;i<ns;i++) { int32_t v=((int32_t)in[i]*volumePct)/100; st[2*i]=(int16_t)v; st[2*i+1]=(int16_t)v; }  // mono -> L=R
+      size_t w=0; i2s_write(I2S_PORT,st,ns*4,&w,portMAX_DELAY);
+    } else if(n==0 && audioEnding && xStreamBufferIsEmpty(audioSB)) {
+      vTaskDelay(pdMS_TO_TICKS(180)); i2s_zero_dma_buffer(I2S_PORT);   // let the DMA tail finish
+      audioEnding=false; speechDone=true;
+    }
+  }
+}
+bool i2sInit() {
+  i2s_config_t cfg={}; cfg.mode=(i2s_mode_t)(I2S_MODE_MASTER|I2S_MODE_TX); cfg.sample_rate=TTS_RATE;
+  cfg.bits_per_sample=I2S_BITS_PER_SAMPLE_16BIT; cfg.channel_format=I2S_CHANNEL_FMT_RIGHT_LEFT;
+  cfg.communication_format=I2S_COMM_FORMAT_STAND_I2S; cfg.intr_alloc_flags=ESP_INTR_FLAG_LEVEL1;
+  cfg.dma_buf_count=6; cfg.dma_buf_len=256; cfg.use_apll=false; cfg.tx_desc_auto_clear=true;
+  i2s_pin_config_t pins={}; pins.bck_io_num=I2S_BCLK; pins.ws_io_num=I2S_LRC; pins.data_out_num=I2S_DIN;
+  pins.data_in_num=I2S_PIN_NO_CHANGE;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4,3,0)
+  pins.mck_io_num=I2S_PIN_NO_CHANGE;                   // never let a zero-initialised MCLK pin claim GPIO0
+#endif
+  if(i2s_driver_install(I2S_PORT,&cfg,0,nullptr)!=ESP_OK) return false;
+  if(i2s_set_pin(I2S_PORT,&pins)!=ESP_OK) return false;
+  i2s_zero_dma_buffer(I2S_PORT);
+  audioSB=xStreamBufferCreate(16384,1); if(!audioSB) return false;
+  xTaskCreatePinnedToCore(audioTask,"audio",4096,nullptr,2,nullptr,0);
+  return true;
+}
+void flushAudio() {
+  if(!audioSB) return;
+  flushDone=false; flushReq=true; unsigned long t=millis();
+  while(!flushDone && millis()-t<200) delay(2);
+}
+void stopSpeakingEx(bool tellBackend) {
+  bool was=speaking||audioActive||audioEnding;
+  audioActive=false; audioEnding=false; speaking=false; speechDone=false; convoActive=false;
+  if(i2sOK) flushAudio();
+  if(was && tellBackend && wsAuthenticated) ws.sendTXT("{\"type\":\"audio_cancel\"}");
+}
+void stopSpeaking() { stopSpeakingEx(true); }
+void speechTick() {
+  if(speechDone) {
+    speechDone=false; speaking=false;
+    if(convoActive && wsAuthenticated && ++convoTurns<MAX_TURNS && millis()<convoDeadline) {
+      if(!listenOnce()) convoActive=false;               // silence ends the conversation
+    } else convoActive=false;
+  }
+  if(speaking && millis()-speakStart>60000) stopSpeaking();
+}
 
 // ---------------- BACKEND MESSAGES ----------------
 void handleServerText(const String& s) {
@@ -363,6 +467,14 @@ void handleServerText(const String& s) {
     if(aRid>0) reportPlay(aPlays,aRun==0);
     return;
   }
+  if(!strcmp(type,"audio_start")) {
+    if(!i2sOK || (int)(d["sample_rate"]|0)!=TTS_RATE) return;
+    const char* tx=d["text"]|""; if(strlen(tx)) { lastReply=tx; showMsg("Sara:",String(tx).substring(0,80),15000); }
+    listenPending=false; flushAudio(); audioEnding=false; audioActive=true; speaking=true; speakStart=millis();
+    return;
+  }
+  if(!strcmp(type,"audio_end"))  { audioActive=false; audioEnding=true; return; }
+  if(!strcmp(type,"audio_stop")) { stopSpeakingEx(false); return; }
   if(!strcmp(type,"schedule_sync")) { saveSchedule(d["routines"].as<JsonArray>()); return; }
   if(!strcmp(type,"routine_complete_ack")) {
     String id=d["event_id"]|""; bool ok=d["completed"]|false;
@@ -384,10 +496,12 @@ void handleServerText(const String& s) {
 void wsEvent(WStype_t t,uint8_t* p,size_t n) {
   if(t==WStype_CONNECTED) {
     wsAuthenticated=false; inflightId="";
-    JsonDocument a; a["type"]="device_auth"; a["device_id"]=DEVICE_ID; a["token"]=DEVICE_AUTH_TOKEN;
+    JsonDocument a; a["type"]="device_auth"; a["device_id"]=DEVICE_ID; a["token"]=DEVICE_AUTH_TOKEN; a["audio"]=i2sOK?"i2s":"none";
     String out; serializeJson(a,out); ws.sendTXT(out); Serial.println("WS connected; auth sent");
   } else if(t==WStype_DISCONNECTED || t==WStype_ERROR) {
     wsAuthenticated=false; inflightId=""; Serial.println("WS disconnected");
+  } else if(t==WStype_BIN) {
+    if(audioActive && i2sOK && audioSB) xStreamBufferSend(audioSB,p,n,pdMS_TO_TICKS(300));
   } else if(t==WStype_TEXT) {
     String s; s.reserve(n+1); for(size_t i=0;i<n;i++) s+=(char)p[i]; handleServerText(s);
   }
@@ -453,7 +567,7 @@ void buttons() {
   static bool prevSOS=HIGH, prevDone=HIGH; static unsigned long lastSOS=0, lastDone=0;
   bool x=digitalRead(SOS_PIN), d=digitalRead(DONE_PIN);
   if(prevSOS==HIGH && x==LOW && millis()-lastSOS>500) {              // SOS: highest priority, independent of routines
-    lastSOS=millis(); listenPending=false;
+    lastSOS=millis(); listenPending=false; stopSpeaking();
     showMsg("SOS!","Calling your parent",12000);
     playTrack(SOS_TRACK);
     queueAdd("sos",0,"",0); flushQueue();
@@ -465,7 +579,7 @@ void buttons() {
       queueAdd("done",aRid,aDate,aRun); flushQueue();
       showMsg("Well done!",wsAuthenticated?"Telling your parent":"Saved - will send soon",10000);
     } else if(aRid>0) Serial.println("DONE already pressed; waiting for backend");
-    else showMsg("No task now","Wait for my reminder");
+    else if(!recording) { if(speaking) stopSpeaking(); startConversation(); }   // no routine: DONE = talk to Sara
   }
   prevSOS=x; prevDone=d;
 }
@@ -491,6 +605,7 @@ void setup() {
   dfSerial.begin(9600,SERIAL_8N1,DF_RX,DF_TX); delay(800);
   playerOK=player.begin(dfSerial,true,true);
   if(playerOK) { player.volume(22); Serial.println("DFPlayer ready"); } else Serial.println("DFPlayer not detected");
+  i2sOK=i2sInit(); Serial.println(i2sOK?"I2S speaker ready":"I2S speaker NOT ready (replies fall back to MP3)");
   tsClient.setInsecure(); ThingSpeak.begin(tsClient);
   WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true); WiFi.begin(WIFI_SSID,WIFI_PASSWORD); lastWiFi=millis();
   showMsg("Hello! I am Sara","",3000);
@@ -500,7 +615,7 @@ void loop() {
   drainGPS();
   wifiTick(); clockTick();
   buttons();                                   // SOS/DONE checked every pass
-  tickLocalScheduler(); tickReminder(); tickListening();
+  tickLocalScheduler(); tickReminder(); tickListening(); speechTick();
   if(millis()-lastFlush>=2000) { lastFlush=millis(); flushQueue(); }
   if(millis()-lastSensor>=SENSOR_MS) { lastSensor=millis(); readSensors(); }
   if(millis()-lastGPSUpload>=GPS_UPLOAD_MS) { lastGPSUpload=millis(); sendSensorUpdate(); }
