@@ -1,51 +1,75 @@
-# SARA AI V3 Phase 3 — device protocol (backend 4.4.0 + firmware V3 voice)
+# SARA AI V3 Phase 3 — integration notes
 
-All frames use the authenticated WebSocket `/ws/voice/{device_id}`.
+## What is included in this backend build
 
-## Authentication
-1. Device sends `{"type":"device_auth","device_id":"ESP32_001","token":"..."}`.
-2. Backend replies `{"type":"auth_ack","server_epoch":<utc seconds>,"tz":"Asia/Kolkata"}`. The firmware treats the socket as authenticated **only after this frame**.
-3. Backend immediately sends `schedule_sync`.
+- FastAPI backend `main.py` upgraded to 4.2.0.
+- Parent portal `static/parent.html` adds Companion controls, mood history and learning history.
+- Parent-controlled switches are stored per paired device:
+  - `conversation_enabled`
+  - `learning_enabled`
+  - `mood_enabled`
+- Learning activity types: `maths`, `english`, `general_knowledge`, `story`, `quiz`.
+- Learning levels: `easy`, `medium`, `challenge`.
+- Mood labels: `happy`, `sad`, `tired`, `worried`, `angry`.
+- Offline command phrase map: `hello`, `repeat`, `help`, `what next`, `water`, `study`, `stop`, `sos`.
+- SOS local audio track is set to 32 to match `/MP3/0032.mp3`.
+- New companion logs intentionally avoid storing raw child chat text and audio recordings.
 
-## Schedule sync (offline cache)
-`{"type":"schedule_sync","routines":[{"id":3,"t":"07:30","m":127,"k":2,"n":"Brush teeth","p":"Time to brush"}]}`
-`m` = weekday bitmask (bit0 = Monday ... bit6 = Sunday), `k` = MP3 track. Sent after auth and whenever a parent creates, edits or deletes a routine (pushed within ~5 s). The ESP32 stores up to 24 routines in flash.
+## Firmware protocol to add to the existing authenticated WebSocket
 
-## Occurrence identity and reminders
-An occurrence is `(routine_id, scheduled_date)`. Online, the backend also assigns a `run_id`.
-- Online: backend sends `sara_action` with `source:"schedule"`, `routine_id`, `run_id`, `scheduled_date`.
-- Offline (clock trusted, device not authenticated): the ESP32 fires the cached routine itself with `run_id = 0`.
-- The device never starts the same `(routine_id, date)` twice, so late backend deliveries after an offline run are ignored.
-- Reminder policy is enforced **on the device**: play 1 immediately, play 2 once after 5 minutes if DONE was not pressed, then stop. The device reports `{"type":"routine_played","routine_id","scheduled_date","plays":1|2,"local":bool}`; the backend creates the run if it does not exist (`origin = device_offline`) and records `plays`.
-- After each reminder finishes (DFPlayer BUSY pin), the device opens one 3-second listening window (online only).
+The existing connection is `/ws/voice/{device_id}`. After the device sends its existing `device_auth` frame, it may send these JSON text frames:
 
-## DONE and SOS (durable queue, duplicate-safe)
-Each event has a unique `event_id` (`ESP32_001-<bootsalt>-<seq>`), stored in flash until acknowledged.
-- DONE: `{"type":"routine_complete","event_id","routine_id","run_id","scheduled_date","offline"}` → `routine_complete_ack` with `completed`, `event_id`, `duplicate`.
-- SOS: `{"type":"device_event","event":"sos","alert_id":<event_id>,...gps}` → `sos_ack` with `event_id`, `duplicate`.
-- Backend dedupes DONE by `event_id` (table `device_events`) and SOS by `alert_id`. The device removes an event only on its ack and retries every ~8 s while connected.
-- A DONE for an unknown/deleted routine is acknowledged with `completed:false` and dropped.
+```json
+{"type":"companion_chat","message":"Hello Sara"}
+{"type":"learning_request","activity":"maths","level":"easy","question":""}
+{"type":"mood_checkin","mood":"happy"}
+{"type":"offline_command","command":"water"}
+```
 
-## Clock
-Trusted from NTP (`IST-5:30`), else backend `server_epoch`, else GPS date/time. Local scheduling stays paused until one is available.
+The server returns the existing `sara_action` structure:
 
-## Parent dashboard
-Routine history now shows `Reminder played N/2`, `Started offline`, and `done offline, synced later`.
+```json
+{"type":"sara_action","action":"play_track","track":5,"text":"Time for a few sips of water!","source":"offline_command"}
+```
 
-## Spoken conversation (voice in, voice out)
-**Flow:** child speaks → ESP32 records (VAD, max 4 s, 8 kHz WAV) → binary WS frame → backend: Gemini hears + answers in one call → Gemini TTS → resampled to 16 kHz mono PCM → streamed back → MAX98357A amplifier speaks it.
-- Device advertises `"audio":"i2s"` inside `device_auth`. Without it (or if TTS fails) the backend falls back to `sara_action` text + local MP3 track.
-- Reply stream: `{"type":"audio_start","sample_rate":16000,"bytes":N,"text":"..."}`, then binary frames of 2048 bytes paced at real time (0.25 s lead), then `{"type":"audio_end"}`. `audio_stop` (server) and `audio_cancel` (device) interrupt.
-- Triggers: automatic listening after a routine reminder, or DONE when no routine is active. After each reply Sara listens again for a follow-up (max 4 turns); silence ends the conversation.
-- SOS cancels any speech on both sides. SOS audio stays the local MP3 (works with no network).
-- Parent switches (chat / learning / mood) still apply. Raw audio and transcripts are never stored; a 3-turn context is kept in server memory only and expires after 10 minutes.
-- Short replies are cached server-side to save latency and Gemini cost.
+The included replacement firmware implements the message paths. It should:
+1. Parse the `sara_action` frame using its existing WebSocket message handler.
+2. Show `text` on the OLED.
+3. Play the returned local MP3 track using the existing DFPlayer serial connection.
+4. Keep the SOS button path separate and highest priority.
+5. Send `mood_checkin` only after the child voluntarily chooses a mood.
+6. Send `learning_request` only when the child starts a learning activity.
+7. Send `companion_chat` only when the child intentionally starts a conversation.
 
-## Limits (not hidden)
-- Spoken replies need Wi-Fi and the Gemini API. Offline, reminders and SOS use the SD-card MP3s only.
-- Speech recognition quality depends on the MAX4466 analog mic and gain; expect misses in noise. An I2S MEMS mic (INMP441) would be a later upgrade.
-- No RTC: full power loss with no Wi-Fi and no GPS time pauses local scheduling. Routines due while powered off are not replayed.
-- If a new routine starts while another is active, the new one takes over.
-- An offline routine that expires without DONE is not reported to the backend.
-- Offline speech recognition is not provided (analog mic, no on-device engine). DFPlayer plays SD-card MP3s only.
-- Gemini replies need the network; they return text plus a local fallback track.
+The backend also accepts `routine_received` and `routine_complete` exactly as in the existing routine protocol. Do not remove those handlers.
+
+## Offline behavior boundary
+
+The backend can provide Gemini AI responses only while the wearable has a network connection. Local DFPlayer MP3 playback and the new START-button shortcuts work without the network. Parent-created schedule firing still depends on the backend connection in this build; the firmware can continue a routine already received, but it does not yet cache and independently fire the complete parent timetable while offline. The `offline_command` message above is a command transport format; it is not by itself offline speech recognition.
+
+The MAX4466 is an analog microphone. It provides an audio signal but does not recognize spoken words. To recognize spoken commands with no network, the ESP32 firmware needs a compatible on-device speech-recognition engine and enough RAM/flash, or a separate speech-recognition module. This cannot be safely selected without inspecting the exact current `.ino`, board variant and memory configuration.
+
+DFPlayer Mini can play only files present on its SD card. Gemini-generated text/audio is not automatically playable through DFPlayer. This phase sends short text plus a chosen local MP3 fallback track.
+
+## Validation performed
+
+- Python source compiled successfully.
+- All inline JavaScript blocks in the three HTML pages passed `node --check`.
+- OpenAPI schema contains all four new companion API paths.
+- Companion defaults, parent-owned settings routes and parent disable enforcement were exercised with a local test database.
+
+The firmware source preserves the current target pin map, routine DONE handshake and SOS track 32, and adds offline START-button shortcuts. These are source-level/local checks, not a Render deployment, Arduino compile or physical hardware test.
+
+
+## Agreed OLED and offline queue behavior
+
+- OLED shows the current Sara response/status and a battery field only; GPS and sensor values are backend/dashboard telemetry.
+- Battery shows `--%` until a safe battery-sense voltage divider is installed and configured. Never connect the LiPo directly to an ESP32 ADC input.
+- DONE for an active routine is persisted in ESP32 Preferences and retried after WebSocket reconnect; the backend acknowledgement clears the active routine.
+- SOS is persisted locally with a stable alert ID and remains queued until `sos_ack` is received.
+- The full parent timetable is not independently executed offline in this phase.
+
+
+## DFPlayer playback policy
+
+The device must stay silent while idle. All MP3 playback is event-driven and one-shot. Track 1 is reserved for the one-time startup welcome; later PLAY_WELCOME/track-1 commands are ignored until the next reboot. Loop-all and single-track loop modes are disabled explicitly.
