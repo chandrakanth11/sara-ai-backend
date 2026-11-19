@@ -70,10 +70,17 @@ def init_db():
             title TEXT NOT NULL, at_time TEXT NOT NULL, prompt TEXT NOT NULL,
             track INTEGER NOT NULL DEFAULT 2,
             days TEXT NOT NULL DEFAULT '[0,1,2,3,4,5,6]',
-            enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL)""")
+            enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
+            parent_id INTEGER, device_id TEXT)""")
         con.execute("""CREATE TABLE IF NOT EXISTS fired (
             routine_id INTEGER NOT NULL, fire_date TEXT NOT NULL,
             PRIMARY KEY (routine_id, fire_date))""")
+        routine_columns = {row[1] for row in con.execute("PRAGMA table_info(routines)").fetchall()}
+        if "parent_id" not in routine_columns:
+            con.execute("ALTER TABLE routines ADD COLUMN parent_id INTEGER")
+        if "device_id" not in routine_columns:
+            con.execute("ALTER TABLE routines ADD COLUMN device_id TEXT")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_routines_owner_device ON routines(parent_id, device_id, at_time)")
         con.execute("""CREATE TABLE IF NOT EXISTS pending (
             id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
             payload TEXT NOT NULL, created_at TEXT NOT NULL)""")
@@ -552,12 +559,13 @@ async def scheduler_loop():
                     con.commit()
                     should_fire = cur.rowcount == 1
                 if should_fire:
+                    target_device = (routine["device_id"] if "device_id" in routine.keys() and routine["device_id"] else DEVICE_ID)
                     await send_sara_action(
-                        DEVICE_ID, routine["prompt"], int(routine["track"]), "schedule",
+                        target_device, routine["prompt"], int(routine["track"]), "schedule",
                         routine_id=int(routine["id"]), routine_title=routine["title"],
                         status="reminder",
                     )
-                    log_event(DEVICE_ID, "routine_due", routine["title"])
+                    log_event(target_device, "routine_due", routine["title"])
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -569,6 +577,7 @@ async def scheduler_loop():
 async def lifespan(app: FastAPI):
     global scheduler_task, notification_task
     init_db()
+    ensure_guardian_tables()
     scheduler_task = asyncio.create_task(scheduler_loop())
     notification_task = asyncio.create_task(notification_retry_loop())
     yield
@@ -1121,6 +1130,117 @@ def parent_device_activity(device_id: str, request: Request, limit: int = 60):
         rows=con.execute("SELECT event,detail,created_at FROM events WHERE device_id=? ORDER BY id DESC LIMIT ?",
                          (device_id,max(1,min(limit,200)))).fetchall()
     return [dict(r) for r in rows]
+
+
+# Parent-owned routine manager. Every routine is scoped to a wearable linked to that parent.
+class ParentRoutineRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    prompt: str = Field(min_length=1, max_length=240)
+    track: int = Field(default=2, ge=1, le=99)
+    days: list[int] = Field(default_factory=lambda: list(range(7)))
+    enabled: bool = True
+
+
+def _validate_parent_routine(req: ParentRoutineRequest):
+    if not req.days or any(day not in range(7) for day in req.days):
+        raise HTTPException(400, "Select at least one valid weekday (0=Monday through 6=Sunday)")
+    if not req.title.strip() or not req.prompt.strip():
+        raise HTTPException(400, "Routine title and reminder message are required")
+
+
+def _parent_routine_device(request: Request, device_id: str):
+    _parent_owns(request, device_id)
+    return device_id
+
+
+def _routine_json(row):
+    return {"id": row["id"], "device_id": row["device_id"], "title": row["title"],
+            "time": row["at_time"], "prompt": row["prompt"], "track": row["track"],
+            "days": json.loads(row["days"]), "enabled": bool(row["enabled"]),
+            "created_at": row["created_at"]}
+
+
+@app.get("/api/v1/parent/devices/{device_id}/routines")
+def parent_list_routines(device_id: str, request: Request):
+    _parent_routine_device(request, device_id)
+    with db() as con:
+        rows = con.execute("SELECT * FROM routines WHERE parent_id=? AND device_id=? ORDER BY at_time,id",
+                           (_require_parent_account(request)["parent_id"], device_id)).fetchall()
+    return [_routine_json(row) for row in rows]
+
+
+@app.post("/api/v1/parent/devices/{device_id}/routines")
+def parent_create_routine(device_id: str, req: ParentRoutineRequest, request: Request):
+    _parent_routine_device(request, device_id)
+    _validate_parent_routine(req)
+    parent_id = _require_parent_account(request)["parent_id"]
+    with db() as con:
+        cur = con.execute("""INSERT INTO routines(title,at_time,prompt,track,days,enabled,created_at,parent_id,device_id)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (req.title.strip(), req.time, req.prompt.strip(), req.track, json.dumps(sorted(set(req.days))),
+             int(req.enabled), _utcnow().isoformat(), parent_id, device_id))
+        con.commit()
+        row = con.execute("SELECT * FROM routines WHERE id=?", (cur.lastrowid,)).fetchone()
+    return {"ok": True, "routine": _routine_json(row)}
+
+
+@app.post("/api/v1/parent/devices/{device_id}/routines/bulk")
+def parent_bulk_create_routines(device_id: str, payload: dict, request: Request):
+    _parent_routine_device(request, device_id)
+    parent_id = _require_parent_account(request)["parent_id"]
+    raw_items = payload.get("routines")
+    if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 50:
+        raise HTTPException(400, "Provide between 1 and 50 routines")
+    try:
+        items = [ParentRoutineRequest(**item) for item in raw_items]
+    except Exception as exc:
+        raise HTTPException(422, f"Invalid routine data: {str(exc)[:300]}")
+    for item in items:
+        _validate_parent_routine(item)
+    created = []
+    with db() as con:
+        for item in items:
+            cur = con.execute("""INSERT INTO routines(title,at_time,prompt,track,days,enabled,created_at,parent_id,device_id)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (item.title.strip(), item.time, item.prompt.strip(), item.track, json.dumps(sorted(set(item.days))),
+                 int(item.enabled), _utcnow().isoformat(), parent_id, device_id))
+            created.append(cur.lastrowid)
+        con.commit()
+        rows = con.execute("SELECT * FROM routines WHERE id IN (" + ",".join("?" for _ in created) + ") ORDER BY at_time,id", created).fetchall()
+    return {"ok": True, "created_count": len(rows), "routines": [_routine_json(row) for row in rows]}
+
+
+@app.put("/api/v1/parent/devices/{device_id}/routines/{routine_id}")
+def parent_update_routine(device_id: str, routine_id: int, req: ParentRoutineRequest, request: Request):
+    _parent_routine_device(request, device_id)
+    _validate_parent_routine(req)
+    parent_id = _require_parent_account(request)["parent_id"]
+    with db() as con:
+        cur = con.execute("""UPDATE routines SET title=?,at_time=?,prompt=?,track=?,days=?,enabled=?
+            WHERE id=? AND parent_id=? AND device_id=?""",
+            (req.title.strip(), req.time, req.prompt.strip(), req.track, json.dumps(sorted(set(req.days))),
+             int(req.enabled), routine_id, parent_id, device_id))
+        con.commit()
+        row = con.execute("SELECT * FROM routines WHERE id=? AND parent_id=? AND device_id=?",
+                          (routine_id, parent_id, device_id)).fetchone()
+    if not cur.rowcount or not row:
+        raise HTTPException(404, "Routine not found")
+    return {"ok": True, "routine": _routine_json(row)}
+
+
+@app.delete("/api/v1/parent/devices/{device_id}/routines/{routine_id}")
+def parent_delete_routine(device_id: str, routine_id: int, request: Request):
+    _parent_routine_device(request, device_id)
+    parent_id = _require_parent_account(request)["parent_id"]
+    with db() as con:
+        cur = con.execute("DELETE FROM routines WHERE id=? AND parent_id=? AND device_id=?",
+                          (routine_id, parent_id, device_id))
+        con.execute("DELETE FROM fired WHERE routine_id=?", (routine_id,))
+        con.commit()
+    if not cur.rowcount:
+        raise HTTPException(404, "Routine not found")
+    return {"ok": True}
 
 
 @app.get("/api/v1/device-logs")
