@@ -44,3 +44,17 @@ Sign in to the admin page using `PARENT_DASHBOARD_TOKEN`. From Admin controls, g
 - Free Render services may sleep. Do not rely on this prototype as the sole emergency notification or child-safety system.
 - Phase 2 TTS endpoint (`POST /api/v1/tts/test`) returns generated WAV for PC testing; it does not yet stream generated TTS audio to the ESP32.
 - The DFPlayer speaker wiring and existing ESP32 firmware are not changed by this backend update.
+
+
+## Time-based routine completion (v4.1)
+
+- Parent routine times are interpreted by the backend using `SARA_TIMEZONE`; keep this set to `Asia/Kolkata` for Indian Standard Time.
+- At the scheduled IST minute, the backend creates one unique routine-run record and sends its routine ID, run ID, message and selected MP3 track to the wearable.
+- The ESP32 plays that routine's selected local MP3 once. It persists the last played run ID so reconnects or restarts do not replay the same scheduled occurrence.
+- The physical DONE button does not play a fixed MP3. It submits the active routine ID and run ID. The backend marks that exact occurrence completed and acknowledges it.
+- After the acknowledgement, the wearable clears the active routine and waits for the next scheduled routine. Pressing DONE when no routine is active does nothing except show a status message.
+- Parent Portal → Routine completion progress shows queued, delivered and completed routine occurrences.
+- Routine MP3 files must exist on the SD card in `/MP3/` using four-digit names, e.g. track 6 is `/MP3/0006.mp3`.
+- SOS remains a separate event and the ESP32 firmware in the companion update uses `/MP3/0032.mp3`.
+
+The backend's SQLite database must be persistent on Render for reliable routine and completion history. Set `SARA_DB_PATH` to a file on the service's persistent disk.

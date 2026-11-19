@@ -13,6 +13,8 @@ services:
         value: gemini-3.8-flash
       - key: DEVICE_ID
         value: ESP32_001
+      - key: DEVICE_AUTH_TOKEN
+        sync: false
       - key: SARA_TIMEZONE
         value: Asia/Kolkata
       - key: PARENT_DASHBOARD_TOKEN

@@ -75,6 +75,16 @@ def init_db():
         con.execute("""CREATE TABLE IF NOT EXISTS fired (
             routine_id INTEGER NOT NULL, fire_date TEXT NOT NULL,
             PRIMARY KEY (routine_id, fire_date))""")
+        # One durable execution record per scheduled routine occurrence.
+        con.execute("""CREATE TABLE IF NOT EXISTS routine_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            routine_id INTEGER NOT NULL, device_id TEXT NOT NULL,
+            scheduled_date TEXT NOT NULL, title TEXT NOT NULL,
+            prompt TEXT NOT NULL, track INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'due',
+            created_at TEXT NOT NULL, delivered_at TEXT, completed_at TEXT,
+            UNIQUE(routine_id, scheduled_date))""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_routine_runs_device_status ON routine_runs(device_id,status)")
         routine_columns = {row[1] for row in con.execute("PRAGMA table_info(routines)").fetchall()}
         if "parent_id" not in routine_columns:
             con.execute("ALTER TABLE routines ADD COLUMN parent_id INTEGER")
@@ -519,7 +529,7 @@ async def send_sara_action(device_id: str, reply: str, track: int, source: str, 
         "track": track, "text": reply, "source": source,
     }
     payload.update(extra)
-    await deliver(device_id, payload)
+    return await deliver(device_id, payload)
 
 
 async def respond_to_device_event(device_id: str, event: str, detail: str = ""):
@@ -528,7 +538,9 @@ async def respond_to_device_event(device_id: str, event: str, detail: str = ""):
         log_event(device_id, "listening_started", detail or "Push-to-talk started")
         return
     elif event == "done":
-        reply, track, mode = await make_ai_reply("I finished my task. Please celebrate with me.")
+        # DONE must complete the active scheduled routine, never play a fixed MP3.
+        log_event(device_id, "done_without_active_routine", detail or "DONE pressed without an active routine")
+        return
     elif event == "sos":
         reply, track, mode = "I heard you. Please go to a trusted grown-up now.", TRACKS["sos"], "safety"
     else:
@@ -551,21 +563,50 @@ async def scheduler_loop():
             for routine in routines:
                 if weekday not in json.loads(routine["days"]):
                     continue
+                target_device = (
+                    routine["device_id"]
+                    if "device_id" in routine.keys() and routine["device_id"]
+                    else DEVICE_ID
+                )
+                now_utc = datetime.now(timezone.utc).isoformat()
                 with db() as con:
-                    cur = con.execute(
+                    fired = con.execute(
                         "INSERT OR IGNORE INTO fired(routine_id,fire_date) VALUES(?,?)",
                         (routine["id"], date_key),
                     )
-                    con.commit()
-                    should_fire = cur.rowcount == 1
-                if should_fire:
-                    target_device = (routine["device_id"] if "device_id" in routine.keys() and routine["device_id"] else DEVICE_ID)
-                    await send_sara_action(
-                        target_device, routine["prompt"], int(routine["track"]), "schedule",
-                        routine_id=int(routine["id"]), routine_title=routine["title"],
-                        status="reminder",
+                    if fired.rowcount != 1:
+                        con.rollback()
+                        continue
+                    run = con.execute(
+                        """INSERT OR IGNORE INTO routine_runs
+                           (routine_id,device_id,scheduled_date,title,prompt,track,status,created_at)
+                           VALUES(?,?,?,?,?,?,'due',?)""",
+                        (routine["id"], target_device, date_key, routine["title"],
+                         routine["prompt"], int(routine["track"]), now_utc),
                     )
-                    log_event(target_device, "routine_due", routine["title"])
+                    if run.rowcount != 1:
+                        con.rollback()
+                        continue
+                    run_id = int(run.lastrowid)
+                    con.commit()
+
+                delivered = await send_sara_action(
+                    target_device, routine["prompt"], int(routine["track"]), "schedule",
+                    routine_id=int(routine["id"]), run_id=run_id,
+                    scheduled_date=date_key, routine_title=routine["title"],
+                    status="reminder",
+                )
+                with db() as con:
+                    con.execute(
+                        """UPDATE routine_runs SET status=?, delivered_at=?
+                           WHERE id=? AND status='due'""",
+                        ("delivered" if delivered else "queued", now_utc if delivered else None, run_id),
+                    )
+                    con.commit()
+                log_event(
+                    target_device, "routine_due",
+                    f"{routine['title']} | routine_id={routine['id']} | run_id={run_id} | IST {minute_key}",
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -590,7 +631,7 @@ async def lifespan(app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Sara AI", version="4.0.0", lifespan=lifespan)
+app = FastAPI(title="Sara AI", version="4.1.0", lifespan=lifespan)
 
 
 class ChatRequest(BaseModel):
@@ -613,7 +654,7 @@ class RoutineRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "Sara AI", "version": "4.0.0"}
+    return {"status": "ok", "service": "Sara AI", "version": "4.1.0"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1132,6 +1173,20 @@ def parent_device_activity(device_id: str, request: Request, limit: int = 60):
     return [dict(r) for r in rows]
 
 
+@app.get("/api/v1/parent/devices/{device_id}/routine-runs")
+def parent_device_routine_runs(device_id: str, request: Request, limit: int = 50):
+    _parent_owns(request, device_id)
+    with db() as con:
+        rows = con.execute(
+            """SELECT id AS run_id,routine_id,scheduled_date,title,track,status,
+                      created_at,delivered_at,completed_at
+               FROM routine_runs WHERE device_id=?
+               ORDER BY scheduled_date DESC,id DESC LIMIT ?""",
+            (device_id, max(1, min(limit, 100))),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 # Parent-owned routine manager. Every routine is scoped to a wearable linked to that parent.
 class ParentRoutineRequest(BaseModel):
     title: str = Field(min_length=1, max_length=80)
@@ -1325,12 +1380,75 @@ async def device_ws(ws: WebSocket, device_id: str):
                 if "latitude" in data or "gps_fix" in data:
                     store_location(device_id, data)
                 log_event(device_id, "sensor", json.dumps(data)[:900])
+            elif msg_type == "routine_received":
+                run_id = int(data.get("run_id") or 0)
+                routine_id = int(data.get("routine_id") or 0)
+                if run_id > 0:
+                    with db() as con:
+                        con.execute(
+                            """UPDATE routine_runs SET status='delivered',
+                               delivered_at=COALESCE(delivered_at,?)
+                               WHERE id=? AND routine_id=? AND device_id=?
+                               AND status IN ('due','queued','delivered')""",
+                            (datetime.now(timezone.utc).isoformat(), run_id, routine_id, device_id),
+                        )
+                        con.commit()
+                await ws.send_json({"type": "routine_received_ack", "run_id": run_id})
             elif msg_type == "routine_complete":
-                log_event(device_id, "routine_complete", str(data.get("routine_id", "")))
-                await send_sara_action(
-                    device_id, "Wonderful work! You completed your routine!",
-                    TRACKS["celebration"], "routine_complete",
-                )
+                routine_id = int(data.get("routine_id") or 0)
+                run_id = int(data.get("run_id") or 0)
+                completed = False
+                run_row = None
+                with db() as con:
+                    if run_id > 0:
+                        run_row = con.execute(
+                            "SELECT * FROM routine_runs WHERE id=? AND routine_id=? AND device_id=?",
+                            (run_id, routine_id, device_id),
+                        ).fetchone()
+                    elif routine_id > 0:
+                        run_row = con.execute(
+                            """SELECT * FROM routine_runs
+                               WHERE routine_id=? AND device_id=? AND status IN ('due','queued','delivered')
+                               ORDER BY id DESC LIMIT 1""",
+                            (routine_id, device_id),
+                        ).fetchone()
+                    if run_row:
+                        if run_row["status"] != "completed":
+                            con.execute(
+                                """UPDATE routine_runs SET status='completed', completed_at=?
+                                   WHERE id=? AND device_id=?""",
+                                (datetime.now(timezone.utc).isoformat(), run_row["id"], device_id),
+                            )
+                            con.commit()
+                        completed = True
+                        title = run_row["title"]
+                    else:
+                        title = "Unknown or inactive routine"
+
+                if completed:
+                    log_event(
+                        device_id, "routine_complete",
+                        f"{title} | routine_id={routine_id} | run_id={run_row['id']}",
+                    )
+                    await ws.send_json({
+                        "type": "routine_complete_ack",
+                        "routine_id": routine_id,
+                        "run_id": int(run_row["id"]),
+                        "completed": True,
+                        "message": "Routine completed. Waiting for the next scheduled routine.",
+                    })
+                else:
+                    log_event(
+                        device_id, "routine_complete_rejected",
+                        f"routine_id={routine_id} | run_id={run_id}",
+                    )
+                    await ws.send_json({
+                        "type": "routine_complete_ack",
+                        "routine_id": routine_id,
+                        "run_id": run_id,
+                        "completed": False,
+                        "message": "No matching active routine was found.",
+                    })
             else:
                 await ws.send_json({"type": "ack", "message": "Event received"})
     except WebSocketDisconnect:
