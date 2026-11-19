@@ -6,13 +6,15 @@ import logging
 import wave
 import io
 import secrets
+import hashlib
+import re
 import httpx
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Header
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Header, Request, Response
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -607,11 +609,20 @@ def health():
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    path = os.path.join("static", "index.html")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "index.html")
     if not os.path.exists(path):
         return HTMLResponse("<h1>Sara AI backend is running</h1>")
     with open(path, encoding="utf-8") as f:
         return f.read()
+
+
+@app.get("/parent", response_class=HTMLResponse)
+def parent_home():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "parent.html")
+    if not os.path.exists(path):
+        raise HTTPException(404, "Parent portal page not found")
+    with open(path, encoding="utf-8") as f:
+        return HTMLResponse(f.read())
 
 
 @app.get("/api/v1/config")
@@ -652,7 +663,8 @@ def status(device_id: str):
 
 
 @app.get("/api/v1/routines")
-def get_routines():
+def get_routines(request: Request):
+    _require_admin(request)
     with db() as con:
         rows = con.execute("SELECT * FROM routines ORDER BY at_time,id").fetchall()
     return [{
@@ -663,7 +675,8 @@ def get_routines():
 
 
 @app.post("/api/v1/routines")
-def create_routine(req: RoutineRequest):
+def create_routine(req: RoutineRequest, request: Request):
+    _require_admin(request)
     if any(day not in range(7) for day in req.days):
         raise HTTPException(400, "Days must use 0=Monday through 6=Sunday")
     with db() as con:
@@ -679,7 +692,8 @@ def create_routine(req: RoutineRequest):
 
 
 @app.put("/api/v1/routines/{routine_id}")
-def update_routine(routine_id: int, req: RoutineRequest):
+def update_routine(routine_id: int, req: RoutineRequest, request: Request):
+    _require_admin(request)
     if any(day not in range(7) for day in req.days):
         raise HTTPException(400, "Days must use 0=Monday through 6=Sunday")
     with db() as con:
@@ -696,7 +710,8 @@ def update_routine(routine_id: int, req: RoutineRequest):
 
 
 @app.delete("/api/v1/routines/{routine_id}")
-def delete_routine(routine_id: int):
+def delete_routine(routine_id: int, request: Request):
+    _require_admin(request)
     with db() as con:
         cur = con.execute("DELETE FROM routines WHERE id=?", (routine_id,))
         con.commit()
@@ -706,8 +721,8 @@ def delete_routine(routine_id: int):
 
 
 @app.get("/api/v1/events")
-def get_events(limit: int = 30, x_parent_token: str | None = Header(default=None)):
-    require_parent(x_parent_token)
+def get_events(request: Request, limit: int = 30):
+    _require_admin(request)
     limit = max(1, min(limit, 100))
     with db() as con:
         rows = con.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
@@ -716,8 +731,8 @@ def get_events(limit: int = 30, x_parent_token: str | None = Header(default=None
 
 
 @app.get("/api/v1/parent/safety")
-def parent_safety(x_parent_token: str | None = Header(default=None)):
-    require_parent(x_parent_token)
+def parent_safety(request: Request):
+    _require_admin(request)
     location = current_location(DEVICE_ID)
     with db() as con:
         alerts = con.execute("SELECT alert_id,device_id,detail,latitude,longitude,location_available,location_is_last_known,created_at FROM sos_alerts ORDER BY created_at DESC LIMIT 20").fetchall()
@@ -737,8 +752,8 @@ def parent_safety(x_parent_token: str | None = Header(default=None)):
 
 
 @app.get("/api/v1/parent/location/history")
-def parent_location_history(limit: int = 100, x_parent_token: str | None = Header(default=None)):
-    require_parent(x_parent_token)
+def parent_location_history(request: Request, limit: int = 100):
+    _require_admin(request)
     limit = max(1, min(limit, 500))
     with db() as con:
         rows = con.execute("SELECT latitude,longitude,satellites,gps_time,updated_at FROM location_history WHERE device_id=? ORDER BY id DESC LIMIT ?", (DEVICE_ID, limit)).fetchall()
@@ -746,8 +761,8 @@ def parent_location_history(limit: int = 100, x_parent_token: str | None = Heade
 
 
 @app.post("/api/v1/parent/notifications/test")
-async def parent_notification_test(x_parent_token: str | None = Header(default=None)):
-    require_parent(x_parent_token)
+async def parent_notification_test(request: Request):
+    _require_admin(request)
     if not PARENT_PHONE_NUMBERS:
         raise HTTPException(503, "Set PARENT_PHONE_NUMBERS in the server environment")
     test_id = f"test-{int(datetime.now(timezone.utc).timestamp())}"
@@ -780,10 +795,10 @@ async def chat(req: ChatRequest):
 @app.post("/api/v1/tts/test")
 async def test_sara_tts(
     req: TTSRequest,
-    x_parent_token: str | None = Header(default=None),
+    request: Request,
 ):
     """Phase 2 test: return Gemini-generated speech as WAV for PC playback."""
-    require_parent(x_parent_token)
+    _require_admin(request)
     try:
         audio = await generate_sara_speech(req.text)
         return StreamingResponse(
@@ -799,6 +814,323 @@ async def test_sara_tts(
             status_code=502,
             detail=f"TTS generation failed: {type(exc).__name__}",
         ) from exc
+
+
+
+
+# ---------------------------------------------------------------------------
+# SARA GUARDIAN parent accounts, admin pairing and portal API compatibility
+# ---------------------------------------------------------------------------
+ADMIN_COOKIE = "sara_admin_session"
+PARENT_COOKIE = "sara_parent_session"
+SESSION_TTL_SECONDS = 60 * 60 * 24 * 7
+
+
+def ensure_guardian_tables():
+    with db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS guardian_parents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS guardian_sessions (
+            token_hash TEXT PRIMARY KEY, role TEXT NOT NULL, parent_id INTEGER,
+            expires_at TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS guardian_devices (
+            device_id TEXT PRIMARY KEY, parent_id INTEGER, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS guardian_pairing_codes (
+            code_hash TEXT PRIMARY KEY, device_id TEXT NOT NULL, expires_at TEXT NOT NULL,
+            used_at TEXT, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS device_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
+            level TEXT NOT NULL DEFAULT 'INFO', message TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        con.commit()
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _hash_secret(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _password_hash(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 210000)
+    return salt.hex() + "$" + digest.hex()
+
+
+def _password_ok(password: str, stored: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored.split("$", 1)
+        check = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 210000)
+        return secrets.compare_digest(check.hex(), digest_hex)
+    except Exception:
+        return False
+
+
+def _new_session(role: str, parent_id: int | None = None) -> str:
+    raw = secrets.token_urlsafe(36)
+    now = _utcnow()
+    with db() as con:
+        con.execute("INSERT INTO guardian_sessions(token_hash,role,parent_id,expires_at,created_at) VALUES(?,?,?,?,?)",
+                    (_hash_secret(raw), role, parent_id,
+                     (now + __import__("datetime").timedelta(seconds=SESSION_TTL_SECONDS)).isoformat(),
+                     now.isoformat()))
+        con.commit()
+    return raw
+
+
+def _session(request: Request, role: str | None = None):
+    if role == "admin":
+        raw = request.cookies.get(ADMIN_COOKIE)
+    elif role == "parent":
+        raw = request.cookies.get(PARENT_COOKIE)
+    else:
+        raw = request.cookies.get(ADMIN_COOKIE) or request.cookies.get(PARENT_COOKIE)
+    if not raw:
+        return None
+    with db() as con:
+        row = con.execute("SELECT * FROM guardian_sessions WHERE token_hash=?", (_hash_secret(raw),)).fetchone()
+    if not row or datetime.fromisoformat(row["expires_at"]) <= _utcnow():
+        return None
+    if role and row["role"] != role:
+        return None
+    return row
+
+
+def _require_admin(request: Request):
+    if not _session(request, "admin"):
+        raise HTTPException(401, "Admin session required")
+
+
+def _require_parent_account(request: Request):
+    row = _session(request, "parent")
+    if not row:
+        raise HTTPException(401, "Parent session required")
+    return row
+
+
+def _set_cookie(response: Response, name: str, token: str):
+    response.set_cookie(name, token, max_age=SESSION_TTL_SECONDS, httponly=True,
+                        secure=True, samesite="lax", path="/")
+
+
+@app.on_event("startup")
+def guardian_db_startup():
+    ensure_guardian_tables()
+
+
+@app.post("/api/v1/parent/login")
+def admin_parent_login(payload: dict, response: Response):
+    token = str(payload.get("token", ""))
+    if not PARENT_DASHBOARD_TOKEN:
+        raise HTTPException(503, "PARENT_DASHBOARD_TOKEN is not configured on Render")
+    if not secrets.compare_digest(token, PARENT_DASHBOARD_TOKEN):
+        raise HTTPException(401, "Invalid admin master token")
+    raw = _new_session("admin")
+    _set_cookie(response, ADMIN_COOKIE, raw)
+    return {"ok": True, "authenticated": True}
+
+
+@app.get("/api/v1/parent/session")
+def admin_parent_session(request: Request):
+    row = _session(request, "admin")
+    if row:
+        return {"authenticated": True}
+    return {"authenticated": False, "reason": "Admin session required"}
+
+
+@app.post("/api/v1/parent/logout")
+def admin_parent_logout(response: Response, request: Request):
+    raw = request.cookies.get(ADMIN_COOKIE)
+    if raw:
+        with db() as con:
+            con.execute("DELETE FROM guardian_sessions WHERE token_hash=?", (_hash_secret(raw),))
+            con.commit()
+    response.delete_cookie(ADMIN_COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/v1/parent/register")
+def parent_register(payload: dict):
+    username = str(payload.get("username", "")).strip().lower()
+    password = str(payload.get("password", ""))
+    display_name = str(payload.get("display_name", "")).strip()[:100]
+    if not re.fullmatch(r"[a-z0-9_.-]{3,40}", username):
+        raise HTTPException(400, "Username must be 3–40 characters (letters, numbers, dot, underscore or hyphen)")
+    if len(password) < 8 or len(password) > 128:
+        raise HTTPException(400, "Password must be 8–128 characters")
+    try:
+        with db() as con:
+            con.execute("INSERT INTO guardian_parents(username,password_hash,display_name,created_at) VALUES(?,?,?,?)",
+                        (username, _password_hash(password), display_name, _utcnow().isoformat()))
+            con.commit()
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "That username is already registered")
+    return {"ok": True}
+
+
+@app.post("/api/v1/parent/account/login")
+def parent_account_login(payload: dict, response: Response):
+    username = str(payload.get("username", "")).strip().lower()
+    password = str(payload.get("password", ""))
+    with db() as con:
+        parent = con.execute("SELECT * FROM guardian_parents WHERE username=?", (username,)).fetchone()
+    if not parent or not _password_ok(password, parent["password_hash"]):
+        raise HTTPException(401, "Incorrect username or password")
+    raw = _new_session("parent", int(parent["id"]))
+    _set_cookie(response, PARENT_COOKIE, raw)
+    return {"ok": True}
+
+
+@app.get("/api/v1/parent/account/session")
+def parent_account_session(request: Request):
+    row = _session(request, "parent")
+    if not row:
+        return {"authenticated": False}
+    with db() as con:
+        p = con.execute("SELECT username,display_name FROM guardian_parents WHERE id=?", (row["parent_id"],)).fetchone()
+    if not p:
+        return {"authenticated": False}
+    return {"authenticated": True, "username": p["username"], "display_name": p["display_name"]}
+
+
+@app.post("/api/v1/parent/account/logout")
+def parent_account_logout(response: Response, request: Request):
+    raw = request.cookies.get(PARENT_COOKIE)
+    if raw:
+        with db() as con:
+            con.execute("DELETE FROM guardian_sessions WHERE token_hash=?", (_hash_secret(raw),))
+            con.commit()
+    response.delete_cookie(PARENT_COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/v1/admin/pairing-codes")
+def admin_create_pairing_code(request: Request, device_id: str):
+    _require_admin(request)
+    device_id = device_id.strip()[:100]
+    if not device_id:
+        raise HTTPException(400, "device_id is required")
+    code = secrets.token_hex(3).upper()
+    now = _utcnow()
+    expires = now + __import__("datetime").timedelta(minutes=30)
+    with db() as con:
+        con.execute("INSERT INTO guardian_devices(device_id,created_at) VALUES(?,?) ON CONFLICT(device_id) DO NOTHING",
+                    (device_id, now.isoformat()))
+        con.execute("INSERT INTO guardian_pairing_codes(code_hash,device_id,expires_at,created_at) VALUES(?,?,?,?)",
+                    (_hash_secret(code), device_id, expires.isoformat(), now.isoformat()))
+        con.commit()
+    return {"device_id": device_id, "pairing_code": code, "expires_at": expires.isoformat()}
+
+
+@app.get("/api/v1/admin/parents")
+def admin_list_parents(request: Request):
+    _require_admin(request)
+    with db() as con:
+        rows = con.execute("""SELECT p.id,p.username,p.display_name,p.created_at,
+            COUNT(d.device_id) AS device_count FROM guardian_parents p
+            LEFT JOIN guardian_devices d ON d.parent_id=p.id GROUP BY p.id ORDER BY p.id DESC""").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/admin/overview")
+def admin_overview(request: Request):
+    _require_admin(request)
+    with db() as con:
+        rows = con.execute("""SELECT d.device_id,d.parent_id,p.username AS owner_username,d.created_at
+            FROM guardian_devices d LEFT JOIN guardian_parents p ON p.id=d.parent_id ORDER BY d.created_at DESC""").fetchall()
+    result = []
+    for r in rows:
+        loc = current_location(r["device_id"])
+        with db() as con:
+            count = con.execute("SELECT COUNT(*) FROM sos_alerts WHERE device_id=?", (r["device_id"],)).fetchone()[0]
+        result.append({"device_id": r["device_id"], "owner_username": r["owner_username"],
+                       "connected": r["device_id"] in clients, "sos_count": count, "location": loc})
+    if not result:
+        result.append({"device_id": DEVICE_ID, "owner_username": None, "connected": DEVICE_ID in clients,
+                       "sos_count": 0, "location": current_location(DEVICE_ID)})
+    return result
+
+
+@app.get("/api/v1/admin/devices/{device_id}/location")
+def admin_device_location(device_id: str, request: Request):
+    _require_admin(request)
+    return current_location(device_id)
+
+
+@app.post("/api/v1/parent/devices/pair")
+def parent_pair_device(payload: dict, request: Request):
+    parent = _require_parent_account(request)
+    code = str(payload.get("pairing_code", "")).strip().upper()
+    if not code:
+        raise HTTPException(400, "Pairing code is required")
+    with db() as con:
+        row = con.execute("SELECT * FROM guardian_pairing_codes WHERE code_hash=?", (_hash_secret(code),)).fetchone()
+        if not row or row["used_at"] or datetime.fromisoformat(row["expires_at"]) <= _utcnow():
+            raise HTTPException(400, "Pairing code is invalid, expired or already used")
+        con.execute("UPDATE guardian_pairing_codes SET used_at=? WHERE code_hash=?", (_utcnow().isoformat(), _hash_secret(code)))
+        con.execute("UPDATE guardian_devices SET parent_id=? WHERE device_id=?", (parent["parent_id"], row["device_id"]))
+        con.commit()
+    return {"ok": True, "device_id": row["device_id"], "message": "Wearable linked successfully."}
+
+
+@app.get("/api/v1/parent/devices")
+def parent_devices(request: Request):
+    parent = _require_parent_account(request)
+    with db() as con:
+        rows = con.execute("SELECT device_id FROM guardian_devices WHERE parent_id=? ORDER BY created_at DESC",
+                           (parent["parent_id"],)).fetchall()
+    result=[]
+    for r in rows:
+        did=r["device_id"]
+        with db() as con:
+            last=con.execute("SELECT created_at FROM events WHERE device_id=? ORDER BY id DESC LIMIT 1",(did,)).fetchone()
+            sos=con.execute("SELECT COUNT(*) FROM sos_alerts WHERE device_id=?",(did,)).fetchone()[0]
+        result.append({"device_id":did,"connected":did in clients,"last_seen":last["created_at"] if last else None,"sos_count":sos})
+    return result
+
+
+def _parent_owns(request: Request, device_id: str):
+    parent=_require_parent_account(request)
+    with db() as con:
+        row=con.execute("SELECT 1 FROM guardian_devices WHERE device_id=? AND parent_id=?",(device_id,parent["parent_id"])).fetchone()
+    if not row: raise HTTPException(403,"This wearable is not linked to your parent account")
+
+
+@app.get("/api/v1/parent/devices/{device_id}/location")
+def parent_device_location(device_id: str, request: Request):
+    _parent_owns(request,device_id)
+    return current_location(device_id)
+
+
+@app.get("/api/v1/parent/devices/{device_id}/sos")
+def parent_device_sos(device_id: str, request: Request, limit: int = 30):
+    _parent_owns(request,device_id)
+    with db() as con:
+        rows=con.execute("SELECT detail,created_at,location_is_last_known FROM sos_alerts WHERE device_id=? ORDER BY created_at DESC LIMIT ?",
+                         (device_id,max(1,min(limit,100)))).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/parent/devices/{device_id}/activity")
+def parent_device_activity(device_id: str, request: Request, limit: int = 60):
+    _parent_owns(request,device_id)
+    with db() as con:
+        rows=con.execute("SELECT event,detail,created_at FROM events WHERE device_id=? ORDER BY id DESC LIMIT ?",
+                         (device_id,max(1,min(limit,200)))).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/device-logs")
+def device_logs(limit: int = 100, x_parent_token: str | None = Header(default=None)):
+    require_parent(x_parent_token)
+    with db() as con:
+        rows=con.execute("SELECT level,message,created_at FROM device_logs ORDER BY id DESC LIMIT ?",
+                         (max(1,min(limit,500)),)).fetchall()
+    return [dict(r) for r in rows]
+
 
 
 @app.websocket("/ws/voice/{device_id}")
@@ -890,3 +1222,7 @@ async def device_ws(ws: WebSocket, device_id: str):
             if clients.get(device_id) is ws:
                 clients.pop(device_id, None)
         log_event(device_id, "device_offline", "WebSocket disconnected")
+
+
+# Ensure the additive Guardian tables exist even when FastAPI uses a custom lifespan.
+ensure_guardian_tables()
