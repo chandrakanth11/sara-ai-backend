@@ -132,3 +132,14 @@ Check these against the physical soldering before uploading. The saved V2 firmwa
 ## OLED and battery measurement note
 
 The OLED shows only SARA AI, the current response/status and a battery percentage field. The firmware displays `--%` until a safe battery-voltage sensing divider is physically installed and its ADC input is configured. Do not connect a 3.7–4.2 V LiPo directly to an ESP32 ADC pin; the current hardware list does not specify a safe battery-sense divider, and capacitors alone cannot provide a battery-voltage measurement. GPS, MPU6050, ADS1115 and microphone telemetry are sent to the backend rather than shown on the OLED.
+
+
+## DFPlayer one-shot / idle-silence policy (V3.2)
+
+- DFPlayer loop-all mode is explicitly disabled during initialization and before each track command. Firmware uses one-shot `playMp3Folder()` playback; it does not call loop/loop-folder APIs.
+- `/MP3/0001.mp3` is reserved for the power-on welcome and plays once per boot. Repeated welcome commands are ignored for the remainder of that boot.
+- With no scheduled routine, AI command or button event, the DFPlayer remains silent.
+- Scheduled routine audio is played once per unique routine run; the run ID is persisted to suppress duplicate delivery.
+- SOS uses `/MP3/0032.mp3` as a one-shot event.
+- Offline START tap shortcuts no longer replay the welcome track: 1 tap = water (track 5), 2 taps = study (track 6), 3 taps = encouragement (track 7), 4+ taps = retry (track 8). Holding START repeats the last non-SOS track.
+- Track 1 may still be listed by a backend response, but the firmware suppresses it after the startup welcome has played.

@@ -68,3 +68,8 @@ The firmware source preserves the current target pin map, routine DONE handshake
 - DONE for an active routine is persisted in ESP32 Preferences and retried after WebSocket reconnect; the backend acknowledgement clears the active routine.
 - SOS is persisted locally with a stable alert ID and remains queued until `sos_ack` is received.
 - The full parent timetable is not independently executed offline in this phase.
+
+
+## DFPlayer playback policy
+
+The device must stay silent while idle. All MP3 playback is event-driven and one-shot. Track 1 is reserved for the one-time startup welcome; later PLAY_WELCOME/track-1 commands are ignored until the next reboot. Loop-all and single-track loop modes are disabled explicitly.

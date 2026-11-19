@@ -105,6 +105,7 @@ String pendingSOSAlertId="";
 bool wsAuthenticated=false;
 uint16_t lastPlayedTrack=1;
 bool offlineStartPending=false;
+bool startupWelcomePlayed=false; // Track 1 is reserved for the one-time power-on greeting.
 String oledLine1="Sara AI ready", oledLine2="";
 int batteryPercent=-1; // Safe default: no battery ADC divider is defined/wired.
 unsigned long offlineStartPressedAt=0, offlineTapAt=0;
@@ -132,7 +133,19 @@ void showMsg(const String& a,const String& b="") {
  renderDisplay();
 }
 void playTrack(uint16_t n) {
- if(playerOK && n>=1 && n<=99) { player.playMp3Folder(n); lastPlayedTrack=n; Serial.printf("Playing /MP3/%04u.mp3\n",n); }
+ if(!playerOK || n<1 || n>99) return;
+ // The welcome greeting is a power-on event, never a recurring command.
+ if(n==1 && startupWelcomePlayed) {
+   Serial.println("Welcome track suppressed: it already played at startup");
+   return;
+ }
+ if(n==1) startupWelcomePlayed=true;
+ // Force the DFPlayer out of loop-all mode before every one-shot playback.
+ player.disableLoopAll();
+ player.disableLoop();
+ player.playMp3Folder(n);
+ lastPlayedTrack=n;
+ Serial.printf("Playing once: /MP3/%04u.mp3\n",n);
 }
 void sendEvent(const char* eventName,const char* message="") {
   if(WiFi.status()!=WL_CONNECTED || !wsStarted || !wsAuthenticated) {
@@ -485,8 +498,8 @@ void buttons() {
   bool d=digitalRead(DONE_PIN);
 
   // START is push-to-talk while online. Offline, the same button provides
-  // local MP3 shortcuts because the MAX4466 has no standalone speech decoder:
-  // 1 tap = welcome, 2 taps = water, 3 taps = study, hold = repeat last track.
+  // local MP3 shortcuts because the MAX4466 has no standalone speech decoder.
+  // Track 1 is reserved for the one-time startup welcome and is never a shortcut.
   bool onlineVoice=(WiFi.status()==WL_CONNECTED && wsStarted && wsAuthenticated);
   if(prevStart==HIGH && s==LOW && millis()-lastStart>350) {
     lastStart=millis();
@@ -504,7 +517,7 @@ void buttons() {
     unsigned long held=millis()-offlineStartPressedAt;
     offlineStartPending=false;
     if(held>=1000) {
-      uint16_t repeatTrack=(lastPlayedTrack==32 || lastPlayedTrack==0)?1:lastPlayedTrack;
+      uint16_t repeatTrack=(lastPlayedTrack==32 || lastPlayedTrack==0 || lastPlayedTrack==1)?5:lastPlayedTrack;
       showMsg("Offline shortcut","Repeat last sound");
       playTrack(repeatTrack);
       offlineTapCount=0;
@@ -515,8 +528,8 @@ void buttons() {
     }
   }
   if(offlineTapCount>0 && millis()-offlineTapAt>650) {
-    uint16_t localTrack=offlineTapCount==1?1:(offlineTapCount==2?5:(offlineTapCount==3?6:8));
-    const char* localLabel=offlineTapCount==1?"Welcome":(offlineTapCount==2?"Water time":(offlineTapCount==3?"Study time":"Try again"));
+    uint16_t localTrack=offlineTapCount==1?5:(offlineTapCount==2?6:(offlineTapCount==3?7:8));
+    const char* localLabel=offlineTapCount==1?"Water time":(offlineTapCount==2?"Study time":(offlineTapCount==3?"Encouragement":"Try again"));
     showMsg("Offline shortcut",localLabel);
     playTrack(localTrack);
     Serial.printf("Offline shortcut: %s (track %u)\\n",localLabel,localTrack);
@@ -571,7 +584,13 @@ void setup() {
  Serial.printf("GPS UART: RX=%d TX=%d at 9600 baud\\n",GPS_RX,GPS_TX);
  Serial.printf("DFPlayer UART: RX=%d TX=%d at 9600 baud\\n",DF_RX,DF_TX);
  delay(800);
- playerOK=player.begin(dfSerial,true,true); if(playerOK) { player.volume(22); Serial.println("DFPlayer ready"); playTrack(1); } else Serial.println("DFPlayer not detected");
+ playerOK=player.begin(dfSerial,true,true); if(playerOK) {
+   player.volume(22);
+   player.disableLoopAll();
+   player.disableLoop();
+   Serial.println("DFPlayer ready; all loop modes disabled");
+   playTrack(1); // One welcome greeting per power-on only.
+ } else Serial.println("DFPlayer not detected");
  tsClient.setInsecure(); ThingSpeak.begin(tsClient); connectWiFi(); if(WiFi.status()==WL_CONNECTED) syncClock();
  showMsg("Sara AI ready",clockOK?"IST clock ready":"Waiting for NTP");
 }
