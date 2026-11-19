@@ -90,7 +90,7 @@ The backend responds with the existing `sara_action` shape (`action`, `track`, `
 
 ### Important hardware / offline limitation
 
-This ZIP contains backend Python and HTML files only; it does not contain the ESP32 `.ino` firmware. Therefore the WebSocket protocol is ready on the backend, but the wearable is not yet wired in software to send the new message types or display the new screens. The MAX4466 is an analog microphone, not an offline speech-recognition processor. True offline spoken keyword recognition requires a suitable on-device speech-recognition implementation/model or additional hardware. Existing local MP3 routine playback and physical buttons can remain offline.
+The complete bundle includes the replacement ESP32 `.ino` firmware. It implements the companion message paths, OLED response/status display, routine completion handshake and local button shortcuts. The MAX4466 is an analog microphone, not an offline speech-recognition processor. True offline spoken keyword recognition requires a suitable on-device speech-recognition implementation/model or additional hardware. Existing local MP3 playback and physical buttons work offline.
 
 DFPlayer Mini plays files stored on its SD card; it cannot directly play arbitrary Gemini-generated speech. This build sends a response text and a local MP3 track command. The separate Gemini TTS test endpoint is for PC/browser testing, not direct ESP32 DFPlayer playback.
 
@@ -101,7 +101,7 @@ Mood check-ins are voluntary and must not be treated as diagnosis or inferred au
 
 ## Firmware companion behavior
 
-Use the replacement `SARA_AI_V3_PHASE3.ino` included in the complete build bundle. It is based on the saved V2 routine firmware and preserves its GPIO assignments, routine completion handshake, GPS/sensor code and dedicated SOS button/track 32.
+Use the replacement `SARA_AI_V3_PHASE3_FINAL.ino` supplied separately and also included in the complete build bundle. It preserves the current GPIO assignments, routine completion handshake, GPS/sensor telemetry and dedicated SOS button/track 32. The OLED is restricted to Sara response/status text and battery status; sensor and GPS readings remain on the backend/parent dashboard.
 
 With the existing START push-to-talk flow, say an explicit request such as:
 - "Sara, I feel happy" (or sad, tired, worried, angry) to voluntarily save a mood check-in.
@@ -114,7 +114,7 @@ When the device is offline, START becomes a local MP3 shortcut:
 - 3 taps: study track 6
 - Hold: repeat the last local track (SOS track 32 is intentionally not repeated)
 
-These are button shortcuts, not offline speech recognition. The backend still handles parent-created schedule timing; the wearable can play already-delivered local MP3 reminders while disconnected, but this firmware does not yet cache and independently trigger the full parent timetable offline. True offline spoken-word recognition and fully offline parent timetable execution are separate engineering steps.
+These are button shortcuts, not offline speech recognition. The backend still handles parent-created schedule timing; the wearable can play an already-delivered local MP3 reminder while disconnected, but this firmware does not independently trigger the full parent timetable offline. A DONE request for an active routine is saved in ESP32 Preferences and retried after reconnect. SOS is also queued persistently with a stable alert ID until the backend acknowledges it. True offline spoken-word recognition and fully offline parent timetable execution are separate engineering steps.
 
 
 ## Current ESP32 pin map in the V3 firmware
@@ -127,3 +127,8 @@ These are button shortcuts, not offline speech recognition. The backend still ha
 - Status LED GPIO2
 
 Check these against the physical soldering before uploading. The saved V2 firmware in the Library used DFPlayer GPIO16/17; this V3 replacement uses the later RX26/TX25 wiring target recorded for the current build.
+
+
+## OLED and battery measurement note
+
+The OLED shows only SARA AI, the current response/status and a battery percentage field. The firmware displays `--%` until a safe battery-voltage sensing divider is physically installed and its ADC input is configured. Do not connect a 3.7–4.2 V LiPo directly to an ESP32 ADC pin; the current hardware list does not specify a safe battery-sense divider, and capacitors alone cannot provide a battery-voltage measurement. GPS, MPU6050, ADS1115 and microphone telemetry are sent to the backend rather than shown on the OLED.

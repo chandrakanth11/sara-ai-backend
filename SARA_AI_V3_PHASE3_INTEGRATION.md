@@ -32,7 +32,7 @@ The server returns the existing `sara_action` structure:
 {"type":"sara_action","action":"play_track","track":5,"text":"Time for a few sips of water!","source":"offline_command"}
 ```
 
-The firmware should:
+The included replacement firmware implements the message paths. It should:
 1. Parse the `sara_action` frame using its existing WebSocket message handler.
 2. Show `text` on the OLED.
 3. Play the returned local MP3 track using the existing DFPlayer serial connection.
@@ -59,3 +59,12 @@ DFPlayer Mini can play only files present on its SD card. Gemini-generated text/
 - Companion defaults, parent-owned settings routes and parent disable enforcement were exercised with a local test database.
 
 The firmware source preserves the current target pin map, routine DONE handshake and SOS track 32, and adds offline START-button shortcuts. These are source-level/local checks, not a Render deployment, Arduino compile or physical hardware test.
+
+
+## Agreed OLED and offline queue behavior
+
+- OLED shows the current Sara response/status and a battery field only; GPS and sensor values are backend/dashboard telemetry.
+- Battery shows `--%` until a safe battery-sense voltage divider is installed and configured. Never connect the LiPo directly to an ESP32 ADC input.
+- DONE for an active routine is persisted in ESP32 Preferences and retried after WebSocket reconnect; the backend acknowledgement clears the active routine.
+- SOS is persisted locally with a stable alert ID and remains queued until `sos_ack` is received.
+- The full parent timetable is not independently executed offline in this phase.
