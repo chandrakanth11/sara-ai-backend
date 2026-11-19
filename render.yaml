@@ -15,3 +15,9 @@ services:
         value: ESP32_001
       - key: SARA_TIMEZONE
         value: Asia/Kolkata
+      - key: PARENT_DASHBOARD_TOKEN
+        sync: false
+      - key: SARA_TTS_MODEL
+        value: gemini-3.8-flash-tts
+      - key: SARA_TTS_VOICE
+        value: Kore
