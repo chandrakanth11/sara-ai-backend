@@ -44,7 +44,7 @@ TWILIO_SMS_FROM = os.getenv("TWILIO_SMS_FROM", "").strip()
 TWILIO_WHATSAPP_FROM = os.getenv("TWILIO_WHATSAPP_FROM", "").strip()
 
 TRACKS = {
-    "welcome": 1, "reminder": 2, "celebration": 3, "sos": 4,
+    "welcome": 1, "reminder": 2, "celebration": 3, "sos": 32,
     "water": 5, "study": 6, "encouragement": 7, "retry": 8,
 }
 clients: dict[str, WebSocket] = {}
@@ -120,6 +120,21 @@ def init_db():
         sos_columns = {row[1] for row in con.execute("PRAGMA table_info(sos_alerts)").fetchall()}
         if "location_is_last_known" not in sos_columns:
             con.execute("ALTER TABLE sos_alerts ADD COLUMN location_is_last_known INTEGER NOT NULL DEFAULT 0")
+        con.execute("""CREATE TABLE IF NOT EXISTS companion_settings (
+            device_id TEXT PRIMARY KEY,
+            conversation_enabled INTEGER NOT NULL DEFAULT 1,
+            learning_enabled INTEGER NOT NULL DEFAULT 1,
+            mood_enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS mood_checkins (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
+            mood TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS learning_activity (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
+            activity TEXT NOT NULL, level TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT 'started',
+            created_at TEXT NOT NULL)""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_mood_device_date ON mood_checkins(device_id,created_at)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_learning_device_date ON learning_activity(device_id,created_at)")
         con.commit()
 
 
@@ -345,6 +360,71 @@ async def create_sos_alert(device_id: str, data: dict[str, Any]):
             "longitude": lon if has_fix else None, "duplicate": not inserted}
 
 
+
+MOOD_VALUES = {"happy", "sad", "tired", "worried", "angry"}
+LEARNING_ACTIVITIES = {"maths", "english", "general_knowledge", "story", "quiz"}
+LEARNING_LEVELS = {"easy", "medium", "challenge"}
+
+def companion_settings(device_id: str):
+    with db() as con:
+        row = con.execute("SELECT * FROM companion_settings WHERE device_id=?", (device_id,)).fetchone()
+        if not row:
+            now = datetime.now(timezone.utc).isoformat()
+            con.execute("INSERT OR IGNORE INTO companion_settings(device_id,updated_at) VALUES(?,?)", (device_id, now))
+            con.commit()
+            row = con.execute("SELECT * FROM companion_settings WHERE device_id=?", (device_id,)).fetchone()
+    return {
+        "device_id": device_id,
+        "conversation_enabled": bool(row["conversation_enabled"]),
+        "learning_enabled": bool(row["learning_enabled"]),
+        "mood_enabled": bool(row["mood_enabled"]),
+        "updated_at": row["updated_at"],
+    }
+
+async def make_learning_reply(activity: str, level: str, question: str = ""):
+    activity = activity if activity in LEARNING_ACTIVITIES else "quiz"
+    level = level if level in LEARNING_LEVELS else "easy"
+    fallback = {
+        "maths": "Let's count together! What is 2 plus 3?",
+        "english": "Let's learn a word: bright means full of light!",
+        "general_knowledge": "A day has 24 hours. Can you tell me what comes after morning?",
+        "story": "Once a little star helped a friend find the way home. What do you think happened next?",
+        "quiz": "Here is a fun question: how many legs does a spider have?",
+    }[activity]
+    if not GEMINI_API_KEY or genai is None:
+        return fallback, TRACKS["study"], "offline_fallback"
+    prompt = f"""You are Sara, a gentle, encouraging learning companion for a child aged 5 to 8.
+Activity: {activity}. Difficulty: {level}.
+Use simple, age-appropriate English. Give one short prompt or explanation at a time.
+For maths, English and quizzes, encourage the child to try; do not shame mistakes.
+For stories, use safe, kind, non-frightening themes.
+Never ask for the child's name, address, school, phone number, passwords or other private information.
+If the child mentions danger, injury or fear, tell them to go to a trusted grown-up immediately.
+Keep your response under 35 words. Return only the response text.
+Child's request: {question[:240]}"""
+    try:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        result = await asyncio.to_thread(client.models.generate_content, model=GEMINI_MODEL, contents=prompt)
+        reply = " ".join((result.text or "").split())[:240]
+        return (reply or fallback), TRACKS["study"], "gemini_learning"
+    except Exception as exc:
+        log.warning("Learning response failed: %s", type(exc).__name__)
+        return fallback, TRACKS["study"], "offline_fallback"
+
+def offline_command_reply(command: str):
+    key = " ".join(str(command).lower().strip().replace("_", " ").split())
+    commands = {
+        "hello": ("Hello, little star! I am Sara. What shall we do next?", TRACKS["welcome"]),
+        "repeat": ("Of course! I can repeat your last reminder.", TRACKS["retry"]),
+        "help": ("I am here with you. Please go to a trusted grown-up if you need help.", TRACKS["sos"]),
+        "what next": ("Let's check your next routine. You can do it!", TRACKS["reminder"]),
+        "water": ("Time for a few sips of water!", TRACKS["water"]),
+        "study": ("Let's learn one little thing together!", TRACKS["study"]),
+        "stop": ("Okay. I will be quiet now.", TRACKS["retry"]),
+        "sos": ("Please go to a trusted grown-up now. Your SOS button is always available.", TRACKS["sos"]),
+    }
+    return commands.get(key, ("I did not understand. Try saying help, water, study or repeat.", TRACKS["retry"]))
+
 def fallback_reply(message: str):
     m = message.lower()
     if any(k in m for k in ("sos", "help me", "emergency", "scared", "hurt")):
@@ -368,7 +448,7 @@ def parse_ai_json(raw: str, fallback_text: str, fallback_track: int):
         data = json.loads(raw)
         reply = str(data.get("reply", fallback_text))[:240]
         track = int(data.get("track", fallback_track))
-        if track not in range(1, 9):
+        if track not in set(range(1, 9)) | {32}:
             track = fallback_track
         return reply or fallback_text, track
     except Exception:
@@ -382,8 +462,8 @@ async def make_ai_reply(message: str):
     prompt = f"""You are Sara, a gentle, caring routine companion for children aged 5 to 8.
 Use simple, warm English and keep the response short.
 Never ask for private information. If the child may be in danger, tell them to contact a trusted adult immediately. You are not an emergency service.
-Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration, 4 SOS,
-5 water, 6 study, 7 encouragement, 8 retry.
+Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
+5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
 Return only JSON: {{"reply":"short response","track":7}}
 Child's message: {message[:500]}"""
     try:
@@ -481,8 +561,8 @@ async def understand_audio(wav_bytes: bytes):
 First identify the spoken words, then respond as Sara, a gentle routine companion for children aged 5 to 8.
 Use simple, warm English. Keep the reply under 20 words.
 Never ask for private information. If the child sounds unsafe or asks for help, advise them to find a trusted adult immediately.
-Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration, 4 SOS,
-5 water, 6 study, 7 encouragement, 8 retry.
+Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
+5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
 Return ONLY JSON in this exact shape:
 {"transcript":"what the child said","reply":"Sara's short answer","track":7}
 If speech is unclear, transcript should be "" and use track 8."""
@@ -500,13 +580,70 @@ If speech is unclear, transcript should be "" and use track 8."""
         transcript = str(data.get("transcript", ""))[:300]
         reply = str(data.get("reply", fallback_text))[:240]
         track = int(data.get("track", TRACKS["retry"]))
-        if track not in range(1, 9):
+        if track not in set(range(1, 9)) | {32}:
             track = TRACKS["retry"]
         return transcript, reply or fallback_text, track, "gemini_audio"
     except Exception as exc:
         log.warning("Gemini audio request failed: %s", type(exc).__name__)
         return "", fallback_text, TRACKS["retry"], "audio_error"
 
+
+
+async def handle_child_transcript(device_id: str, transcript: str):
+    """Route an intentional child utterance to chat, learning, or a voluntary mood check-in."""
+    clean = " ".join(str(transcript or "").lower().strip().split())[:300]
+    settings = companion_settings(device_id)
+    mood_match = re.search(r"(?:mood check[ -]?in|check[ -]?in|i feel)\s+(happy|sad|tired|worried|angry)\b", clean)
+    if mood_match:
+        mood = mood_match.group(1)
+        if not settings["mood_enabled"]:
+            return "Mood check-ins are paused by your parent. You can talk to a trusted grown-up anytime.", TRACKS["retry"], "parent_control"
+        with db() as con:
+            con.execute("INSERT INTO mood_checkins(device_id,mood,created_at) VALUES(?,?,?)",
+                        (device_id, mood, datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        responses = {
+            "happy": "I am glad you are feeling happy! Would you like to learn or play?",
+            "sad": "I am sorry you feel sad. Would you like to talk to a trusted grown-up?",
+            "tired": "It is okay to feel tired. Tell a grown-up if you need a rest.",
+            "worried": "You are not alone. Please share your worry with a trusted grown-up.",
+            "angry": "Big feelings happen. Take a slow breath and talk to a trusted grown-up.",
+        }
+        log_event(device_id, "mood_checkin", mood)
+        return responses[mood], TRACKS["encouragement"], "mood_checkin"
+
+    learning_intents = [
+        (("maths", "math", "counting", "addition", "subtraction"), "maths"),
+        (("english", "spelling", "phonics", "words"), "english"),
+        (("general knowledge", "science fact", "learn about animals"), "general_knowledge"),
+        (("story", "tell me a story", "bedtime story"), "story"),
+        (("quiz", "quiz me", "ask me a question"), "quiz"),
+    ]
+    selected_activity = None
+    if any(x in clean for x in ("learn", "lesson", "teach me", "quiz", "story")):
+        for terms, activity in learning_intents:
+            if any(term in clean for term in terms):
+                selected_activity = activity
+                break
+        if not selected_activity and "quiz" in clean:
+            selected_activity = "quiz"
+    if selected_activity:
+        if not settings["learning_enabled"]:
+            return "Learning time is paused by your parent. We can try again later.", TRACKS["retry"], "parent_control"
+        level = "challenge" if "challenge" in clean else ("medium" if "medium" in clean else "easy")
+        reply, track, mode = await make_learning_reply(selected_activity, level, clean)
+        with db() as con:
+            con.execute("INSERT INTO learning_activity(device_id,activity,level,outcome,created_at) VALUES(?,?,?,'started',?)",
+                        (device_id, selected_activity, level, datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        return reply, track, mode
+
+    if not settings["conversation_enabled"]:
+        return "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control"
+    reply, track, mode = await make_ai_reply(transcript or "Hello Sara")
+    # Never persist the raw transcript or recording.
+    log_event(device_id, "companion_chat", f"response_mode={mode}")
+    return reply, track, mode
 
 async def send_voice_response(device_id: str, reply: str, track: int, source: str, **extra):
     """Send text and a local DFPlayer track command; no generated audio hardware required."""
@@ -631,7 +768,7 @@ async def lifespan(app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Sara AI", version="4.1.0", lifespan=lifespan)
+app = FastAPI(title="Sara AI", version="4.2.0", lifespan=lifespan)
 
 
 class ChatRequest(BaseModel):
@@ -641,6 +778,12 @@ class ChatRequest(BaseModel):
 
 class TTSRequest(BaseModel):
     text: str = Field(min_length=1, max_length=240)
+
+
+class CompanionSettingsRequest(BaseModel):
+    conversation_enabled: bool = True
+    learning_enabled: bool = True
+    mood_enabled: bool = True
 
 
 class RoutineRequest(BaseModel):
@@ -654,7 +797,7 @@ class RoutineRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "Sara AI", "version": "4.1.0"}
+    return {"status": "ok", "service": "Sara AI", "version": "4.2.0"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -829,6 +972,67 @@ async def parent_notification_test(request: Request):
     for notification_id in ids:
         await attempt_notification(int(notification_id))
     return {"ok": True, "message": "Test notification queued; check delivery status below."}
+
+
+
+@app.get("/api/v1/parent/devices/{device_id}/companion/settings")
+def parent_companion_settings(device_id: str, request: Request):
+    _parent_owns(request, device_id)
+    return companion_settings(device_id)
+
+
+@app.put("/api/v1/parent/devices/{device_id}/companion/settings")
+def parent_update_companion_settings(device_id: str, req: CompanionSettingsRequest, request: Request):
+    _parent_owns(request, device_id)
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as con:
+        con.execute("""INSERT INTO companion_settings(device_id,conversation_enabled,learning_enabled,mood_enabled,updated_at)
+            VALUES(?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET
+            conversation_enabled=excluded.conversation_enabled,
+            learning_enabled=excluded.learning_enabled,
+            mood_enabled=excluded.mood_enabled, updated_at=excluded.updated_at""",
+            (device_id, int(req.conversation_enabled), int(req.learning_enabled), int(req.mood_enabled), now))
+        con.commit()
+    return companion_settings(device_id)
+
+
+@app.get("/api/v1/parent/devices/{device_id}/companion/moods")
+def parent_companion_moods(device_id: str, request: Request, limit: int = 30):
+    _parent_owns(request, device_id)
+    with db() as con:
+        rows = con.execute("SELECT mood,created_at FROM mood_checkins WHERE device_id=? ORDER BY id DESC LIMIT ?",
+                           (device_id, max(1, min(limit, 100)))).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/parent/devices/{device_id}/companion/learning")
+def parent_companion_learning(device_id: str, request: Request, limit: int = 30):
+    _parent_owns(request, device_id)
+    with db() as con:
+        rows = con.execute("SELECT activity,level,outcome,created_at FROM learning_activity WHERE device_id=? ORDER BY id DESC LIMIT ?",
+                           (device_id, max(1, min(limit, 100)))).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/v1/companion/learning")
+async def companion_learning(req: dict, x_device_token: str | None = Header(default=None)):
+    if not DEVICE_AUTH_TOKEN or not x_device_token or not secrets.compare_digest(x_device_token, DEVICE_AUTH_TOKEN):
+        raise HTTPException(401, "Device authorization required")
+    device_id = str(req.get("device_id") or DEVICE_ID)[:100]
+    settings = companion_settings(device_id)
+    if not settings["learning_enabled"]:
+        raise HTTPException(403, "Learning assistant is disabled by the parent")
+    activity = str(req.get("activity", "quiz")).lower()
+    level = str(req.get("level", "easy")).lower()
+    if activity not in LEARNING_ACTIVITIES or level not in LEARNING_LEVELS:
+        raise HTTPException(400, "Unsupported learning activity or level")
+    reply, track, mode = await make_learning_reply(activity, level, str(req.get("question", "")))
+    delivered = await send_voice_response(device_id, reply, track, "learning", activity=activity, level=level, mode=mode)
+    with db() as con:
+        con.execute("INSERT INTO learning_activity(device_id,activity,level,outcome,created_at) VALUES(?,?,?,'started',?)",
+                    (device_id, activity, level, datetime.now(timezone.utc).isoformat()))
+        con.commit()
+    return {"reply": reply, "track": track, "mode": mode, "device_connected": delivered}
 
 
 @app.post("/api/v1/chat")
@@ -1344,12 +1548,17 @@ async def device_ws(ws: WebSocket, device_id: str):
             if packet.get("bytes") is not None:
                 wav_bytes = packet["bytes"]
                 log.info("Received audio: %d bytes from %s", len(wav_bytes), device_id)
-                transcript, reply, track, mode = await understand_audio(wav_bytes)
+                transcript, fallback_text, fallback_track, audio_mode = await understand_audio(wav_bytes)
+                if transcript:
+                    reply, track, mode = await handle_child_transcript(device_id, transcript)
+                else:
+                    reply, track, mode = fallback_text, fallback_track, audio_mode
                 await send_voice_response(
                     device_id, reply, track, "voice",
                     transcript=transcript, mode=mode,
                 )
-                log_event(device_id, "voice_input", transcript or "No transcript")
+                if not transcript:
+                    log_event(device_id, "voice_input", "No clear transcript")
                 continue
 
             raw = packet.get("text") or ""
@@ -1370,12 +1579,67 @@ async def device_ws(ws: WebSocket, device_id: str):
                 else:
                     await respond_to_device_event(device_id, event, detail)
             elif msg_type == "chat" or data.get("message"):
-                message = str(data.get("message", ""))[:500]
-                reply, track, mode = await make_ai_reply(message)
-                await send_voice_response(
-                    device_id, reply, track, "device_chat", mode=mode
-                )
-                log_event(device_id, "device_chat", message)
+                settings = companion_settings(device_id)
+                if not settings["conversation_enabled"]:
+                    await send_voice_response(device_id, "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control")
+                else:
+                    message = str(data.get("message", ""))[:300]
+                    reply, track, mode = await make_ai_reply(message)
+                    await send_voice_response(device_id, reply, track, "device_chat", mode=mode)
+                    # Do not save raw child conversation text.
+                    log_event(device_id, "device_chat", f"response_mode={mode}")
+            elif msg_type == "companion_chat":
+                settings = companion_settings(device_id)
+                if not settings["conversation_enabled"]:
+                    await send_voice_response(device_id, "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control")
+                else:
+                    message = str(data.get("message", ""))[:300]
+                    reply, track, mode = await make_ai_reply(message)
+                    await send_voice_response(device_id, reply, track, "companion_chat", mode=mode)
+                    # Privacy by default: do not persist the child's raw words or audio transcript.
+                    log_event(device_id, "companion_chat", f"response_mode={mode}")
+            elif msg_type == "offline_command":
+                command = str(data.get("command", ""))[:40]
+                reply, track = offline_command_reply(command)
+                await send_voice_response(device_id, reply, track, "offline_command", command=command)
+                log_event(device_id, "offline_command", command)
+            elif msg_type == "mood_checkin":
+                settings = companion_settings(device_id)
+                mood = str(data.get("mood", "")).lower().strip()
+                if not settings["mood_enabled"]:
+                    await ws.send_json({"type": "mood_ack", "saved": False, "reason": "disabled"})
+                elif mood not in MOOD_VALUES:
+                    await ws.send_json({"type": "mood_ack", "saved": False, "reason": "invalid_mood"})
+                else:
+                    with db() as con:
+                        con.execute("INSERT INTO mood_checkins(device_id,mood,created_at) VALUES(?,?,?)",
+                                    (device_id, mood, datetime.now(timezone.utc).isoformat()))
+                        con.commit()
+                    mood_replies = {
+                        "happy": "I am glad you are feeling happy! Would you like to learn or play?",
+                        "sad": "I am sorry you feel sad. Would you like to talk to a trusted grown-up?",
+                        "tired": "It is okay to feel tired. Tell a grown-up if you need a rest.",
+                        "worried": "You are not alone. Please share your worry with a trusted grown-up.",
+                        "angry": "Big feelings happen. Take a slow breath and talk to a trusted grown-up.",
+                    }
+                    await ws.send_json({"type": "mood_ack", "saved": True})
+                    await send_voice_response(device_id, mood_replies[mood], TRACKS["encouragement"], "mood_checkin", mood=mood)
+                    log_event(device_id, "mood_checkin", mood)
+            elif msg_type == "learning_request":
+                settings = companion_settings(device_id)
+                if not settings["learning_enabled"]:
+                    await send_voice_response(device_id, "Learning time is paused by your parent. We can try later.", TRACKS["retry"], "parent_control")
+                else:
+                    activity = str(data.get("activity", "quiz")).lower()
+                    level = str(data.get("level", "easy")).lower()
+                    if activity not in LEARNING_ACTIVITIES: activity = "quiz"
+                    if level not in LEARNING_LEVELS: level = "easy"
+                    reply, track, mode = await make_learning_reply(activity, level, str(data.get("question", "")))
+                    await send_voice_response(device_id, reply, track, "learning", activity=activity, level=level, mode=mode)
+                    with db() as con:
+                        con.execute("INSERT INTO learning_activity(device_id,activity,level,outcome,created_at) VALUES(?,?,?,'started',?)",
+                                    (device_id, activity, level, datetime.now(timezone.utc).isoformat()))
+                        con.commit()
             elif msg_type == "sensor":
                 if "latitude" in data or "gps_fix" in data:
                     store_location(device_id, data)

@@ -58,3 +58,72 @@ Sign in to the admin page using `PARENT_DASHBOARD_TOKEN`. From Admin controls, g
 - SOS remains a separate event and the ESP32 firmware in the companion update uses `/MP3/0032.mp3`.
 
 The backend's SQLite database must be persistent on Render for reliable routine and completion history. Set `SARA_DB_PATH` to a file on the service's persistent disk.
+
+
+## SARA AI V3 Phase 3 companion features (backend + parent portal)
+
+This build adds:
+- Parent-controlled enable/disable switches for AI conversations, learning and mood check-ins.
+- Learning activity types: maths, English, general knowledge, short stories and quizzes; levels: easy, medium and challenge.
+- Voluntary mood check-ins: happy, sad, tired, worried and angry.
+- Offline command response mapping for `hello`, `repeat`, `help`, `what next`, `water`, `study`, `stop` and `sos`.
+- Parent Portal history panels for mood check-ins and learning activity.
+- Privacy-first logging: the new companion WebSocket path does not persist raw child conversation text or microphone audio.
+
+### New parent APIs
+
+All require a valid signed-in parent session and ownership of the linked wearable:
+- `GET /api/v1/parent/devices/{device_id}/companion/settings`
+- `PUT /api/v1/parent/devices/{device_id}/companion/settings`
+- `GET /api/v1/parent/devices/{device_id}/companion/moods`
+- `GET /api/v1/parent/devices/{device_id}/companion/learning`
+
+### ESP32 WebSocket message protocol
+
+Send JSON text frames to the already authenticated `/ws/voice/{device_id}` connection:
+- `{"type":"companion_chat","message":"Hello Sara"}`
+- `{"type":"learning_request","activity":"maths","level":"easy","question":""}`
+- `{"type":"mood_checkin","mood":"happy"}`
+- `{"type":"offline_command","command":"water"}`
+
+The backend responds with the existing `sara_action` shape (`action`, `track`, `text`) so the existing DFPlayer command handler can be reused. Mood check-ins receive a `mood_ack` message. Keep the physical SOS button path separate and higher priority.
+
+### Important hardware / offline limitation
+
+This ZIP contains backend Python and HTML files only; it does not contain the ESP32 `.ino` firmware. Therefore the WebSocket protocol is ready on the backend, but the wearable is not yet wired in software to send the new message types or display the new screens. The MAX4466 is an analog microphone, not an offline speech-recognition processor. True offline spoken keyword recognition requires a suitable on-device speech-recognition implementation/model or additional hardware. Existing local MP3 routine playback and physical buttons can remain offline.
+
+DFPlayer Mini plays files stored on its SD card; it cannot directly play arbitrary Gemini-generated speech. This build sends a response text and a local MP3 track command. The separate Gemini TTS test endpoint is for PC/browser testing, not direct ESP32 DFPlayer playback.
+
+### Child safety and privacy
+
+Mood check-ins are voluntary and must not be treated as diagnosis or inferred automatically from voice. Keep SOS independent from Gemini availability. A child reporting danger, injury or fear should be directed to a trusted adult and the physical SOS path. Parent controls do not replace adult supervision. For production use, retain consent and data-retention controls and use persistent database storage.
+
+
+## Firmware companion behavior
+
+Use the replacement `SARA_AI_V3_PHASE3.ino` included in the complete build bundle. It is based on the saved V2 routine firmware and preserves its GPIO assignments, routine completion handshake, GPS/sensor code and dedicated SOS button/track 32.
+
+With the existing START push-to-talk flow, say an explicit request such as:
+- "Sara, I feel happy" (or sad, tired, worried, angry) to voluntarily save a mood check-in.
+- "Teach me maths", "Let's learn English", "Quiz me", "Tell me a story" or "Teach me general knowledge" to start a learning activity.
+- Other requests continue through the general Sara conversation path.
+
+When the device is offline, START becomes a local MP3 shortcut:
+- 1 tap: welcome track 1
+- 2 taps: water track 5
+- 3 taps: study track 6
+- Hold: repeat the last local track (SOS track 32 is intentionally not repeated)
+
+These are button shortcuts, not offline speech recognition. The backend still handles parent-created schedule timing; the wearable can play already-delivered local MP3 reminders while disconnected, but this firmware does not yet cache and independently trigger the full parent timetable offline. True offline spoken-word recognition and fully offline parent timetable execution are separate engineering steps.
+
+
+## Current ESP32 pin map in the V3 firmware
+
+- OLED / ADS1115 / MPU6050 I²C: SDA GPIO21, SCL GPIO22
+- GPS UART: ESP32 RX GPIO18, TX GPIO19
+- DFPlayer UART: ESP32 RX GPIO26, TX GPIO25 (TX25 to DFPlayer RX through 1 kΩ); BUSY GPIO4
+- MAX4466 OUT: GPIO34
+- START GPIO33, SOS GPIO27, DONE GPIO32 (active LOW, `INPUT_PULLUP`)
+- Status LED GPIO2
+
+Check these against the physical soldering before uploading. The saved V2 firmware in the Library used DFPlayer GPIO16/17; this V3 replacement uses the later RX26/TX25 wiring target recorded for the current build.
