@@ -61,7 +61,7 @@ button.danger{background:linear-gradient(110deg,#65152f,#31142e)!important;borde
 <header class="hero"><div><div class="brand-kicker">◈ SARA AI · CHILD SAFETY NETWORK</div><h1>SARA Guardian</h1><div class="hero-subtitle">AI-powered child safety &amp; emergency assistance</div><p class="hero-subtitle">A live command center for routines, wearable connectivity, voice interaction and device history.</p></div><div class="hero-actions"><span class="hero-mark">● CEO / ADMIN · FULL ACCESS</span><a href="/parent" style="color:#55e6ff">Parent Portal ↗</a><button class="alt" onclick="logoutParent()">Sign out ↗</button></div></header>
 <section class="grid">
 <article class="card"><h2>Wearable status</h2><p id="status" class="status">Checking…</p><p id="detail" class="muted">Device: ESP32_001</p><button class="alt" onclick="refreshStatus()">Refresh</button></article>
-<article class="card"><h2>How voice works</h2><p>Gemini creates a short response and selects a local MP3 track. The DFPlayer plays that track from the SD card. It does not speak newly generated text.</p><p class="small">Schedule timezone: Asia/Kolkata (IST). Keep the device connected to Wi-Fi for live delivery.</p></article>
+<article class="card"><h2>How voice works</h2><p>Gemini creates a short response and selects a local MP3 track. The DFPlayer plays that track from the SD card. It does not speak newly generated text.</p><p class="small">Schedule timezone: Asia/Kolkata (IST, UTC+05:30). Times are saved as HH:MM local clock values; no browser timezone conversion is applied. Keep the device connected to Wi-Fi for live delivery.</p></article>
 </section>
 
 <section class="card"><div class="row" style="justify-content:space-between"><h2>Live GPS · Device Location</h2><span id="adminGpsBadge" class="hero-mark">WAITING FOR GPS</span></div><p id="adminGpsSummary" class="muted">Checking latest device GPS telemetry…</p><div id="adminGpsMap" class="feed" style="height:300px;display:grid;place-items:center">No current GPS fix.</div><p id="adminGpsCoords" class="small"></p><button class="alt" onclick="refreshAdminGPS()">Refresh GPS</button></section>
@@ -72,7 +72,7 @@ button.danger{background:linear-gradient(110deg,#65152f,#31142e)!important;borde
 <input type="hidden" id="routineId">
 <div class="formgrid">
 <div><label>Routine name</label><input id="title" required maxlength="80" placeholder="Brush teeth"></div>
-<div><label>Time (India time)</label><div class="time12"><input id="timeHour" type="number" min="1" max="12" value="7" required aria-label="Hour"><span>:</span><input id="timeMinute" type="number" min="0" max="59" value="15" required aria-label="Minute"><select id="timePeriod" aria-label="AM or PM"><option>AM</option><option>PM</option></select></div></div>
+<div><label>Time (IST · Asia/Kolkata)</label><div class="time12"><input id="timeHour" type="number" min="1" max="12" value="7" required aria-label="Hour"><span>:</span><input id="timeMinute" type="number" min="0" max="59" value="15" required aria-label="Minute"><select id="timePeriod" aria-label="AM or PM"><option>AM</option><option>PM</option></select></div></div>
 <div><label>MP3 track number</label><input id="track" type="number" min="1" max="99" required value="2"></div>
 </div>
 <label>What Sara should say (OLED text) / reminder</label><input id="prompt" required maxlength="240" placeholder="Time to brush your teeth, little star!">
@@ -120,16 +120,70 @@ async function sendChat(){const i=document.getElementById('message'),m=i.value.t
 async function refreshStatus(){try{const j=await api('/api/v1/status/'+id);document.getElementById('status').textContent=j.connected?'Connected':'Waiting for wearable';document.getElementById('detail').textContent='Device: '+id+' · Timezone: '+j.timezone+(j.last_seen?' · Last event: '+formatIST(j.last_seen):'')}catch(e){document.getElementById('status').textContent='Server unavailable'}}
 async function loadRoutines(){try{const rows=await api('/api/v1/routines');const box=document.getElementById('routines');if(!rows.length){box.textContent='No routines yet. Add the first routine above.';return}box.innerHTML=rows.map(r=>`<div class="routine"><div class="row"><strong>${esc(formatTime12(r.time))}</strong><b>${esc(r.title)}</b><span class="small">MP3 ${r.track} · ${r.enabled?'Enabled':'Paused'} · ${r.days.map(d=>dayNames[d]).join(', ')}</span></div><div>${esc(r.prompt)}</div><div class="row" style="margin-top:8px"><button class="alt" onclick="editRoutine(${r.id})">Edit</button><button class="alt" onclick="toggleRoutine(${r.id},${!r.enabled})">${r.enabled?'Pause':'Enable'}</button><button class="danger" onclick="deleteRoutine(${r.id})">Delete</button></div></div>`).join('')}catch(e){document.getElementById('routines').textContent='Could not load routines: '+e.message}}
 function selectedDays(){return [...document.querySelectorAll('#days input:checked')].map(x=>Number(x.value))}
-function timeTo24(hour,minute,period){let h=Number(hour),m=Number(minute);if(!Number.isInteger(h)||h<1||h>12||!Number.isInteger(m)||m<0||m>59)throw new Error('Enter a valid time.');if(period==='AM'){if(h===12)h=0}else if(h!==12)h+=12;return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')}
-function setTime12(value){const [hh,mm]=String(value||'07:15').split(':').map(Number);document.getElementById('timeHour').value=String(hh%12||12);document.getElementById('timeMinute').value=String(mm||0);document.getElementById('timePeriod').value=hh>=12?'PM':'AM'}
+// Routine times are wall-clock IST values. Never pass them through Date/UTC conversion.
+function parseRoutineTime(value){
+  const match=String(value??'').trim().match(/^(\d{1,2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/);
+  if(!match) throw new Error('The saved routine time is not valid. Expected HH:MM (24-hour IST).');
+  const h=Number(match[1]),m=Number(match[2]);
+  if(!Number.isInteger(h)||h<0||h>23||!Number.isInteger(m)||m<0||m>59) throw new Error('The saved routine time is outside the valid range.');
+  return {hour:h,minute:m};
+}
+function timeTo24(hour,minute,period){
+  const h12=Number(String(hour).trim()),m=Number(String(minute).trim());
+  if(!Number.isInteger(h12)||h12<1||h12>12||!Number.isInteger(m)||m<0||m>59) throw new Error('Enter a valid time: hour 1–12 and minute 00–59.');
+  const p=String(period).trim().toUpperCase();
+  if(p!=='AM'&&p!=='PM') throw new Error('Choose AM or PM.');
+  const h24=(h12%12)+(p==='PM'?12:0);
+  return String(h24).padStart(2,'0')+':'+String(m).padStart(2,'0');
+}
+function setTime12(value){
+  const t=parseRoutineTime(value||'07:15');
+  document.getElementById('timeHour').value=String(t.hour%12||12);
+  document.getElementById('timeMinute').value=String(t.minute).padStart(2,'0');
+  document.getElementById('timePeriod').value=t.hour>=12?'PM':'AM';
+}
 function getTime24(){return timeTo24(document.getElementById('timeHour').value,document.getElementById('timeMinute').value,document.getElementById('timePeriod').value)}
-function formatTime12(value){const [hh,mm]=String(value||'00:00').split(':').map(Number);return (hh%12||12)+':'+String(mm).padStart(2,'0')+' '+(hh>=12?'PM':'AM')}
+function formatTime12(value){
+  try{const t=parseRoutineTime(value);return (t.hour%12||12)+':'+String(t.minute).padStart(2,'0')+' '+(t.hour>=12?'PM':'AM')}
+  catch{return 'Invalid time ('+String(value??'')+')'}
+}
 function formatIST(value){const d=new Date(value);return Number.isNaN(d.getTime())?String(value||''):d.toLocaleString('en-IN',{timeZone:'Asia/Kolkata',hour12:true})+' IST'}
 function activityDetailHtml(e){if(e.event==='sensor'){try{const d=JSON.parse(e.detail||'{}');const coord=d.latitude!=null&&d.longitude!=null?Number(d.latitude).toFixed(6)+', '+Number(d.longitude).toFixed(6):'Not available';const n=(v)=>v==null?'—':Number(v).toFixed(2);return `<div class="sensor-values"><span><b>GPS</b><br>${d.gps_fix?'FIX':'NO FIX'} · ${d.satellites??'—'} satellites</span><span><b>Coordinates</b><br>${esc(coord)}</span><span><b>Altitude</b><br>${n(d.altitude_m)} m</span><span><b>Speed</b><br>${n(d.speed_kmph)} km/h</span><span><b>Microphone</b><br>${d.mic_peak_to_peak??'—'}</span><span><b>ADS1115 A0</b><br>${d.ads_a0_raw??'—'}</span><span><b>Accelerometer</b><br>${n(d.accel_x)}, ${n(d.accel_y)}, ${n(d.accel_z)} m/s²</span><span><b>Gyroscope</b><br>${n(d.gyro_x)}, ${n(d.gyro_y)}, ${n(d.gyro_z)}</span><span><b>Temperature</b><br>${n(d.temperature_c)} °C</span></div>`}catch{}}return `<div>${esc(e.detail||'')}</div>`}
 function setDays(days){document.querySelectorAll('#days input').forEach(x=>x.checked=days.includes(Number(x.value)))}
 function resetForm(){document.getElementById('routineForm').reset();document.getElementById('routineId').value='';document.getElementById('formTitle').textContent='Add a daily routine';setTime12('07:15');document.getElementById('track').value='2';setDays([0,1,2,3,4,5,6])}
-async function saveRoutine(e){e.preventDefault();const rid=document.getElementById('routineId').value;const data={title:document.getElementById('title').value,time:getTime24(),track:Number(document.getElementById('track').value),prompt:document.getElementById('prompt').value,days:selectedDays(),enabled:true};try{await api(rid?'/api/v1/routines/'+rid:'/api/v1/routines',{method:rid?'PUT':'POST',body:JSON.stringify(data)});resetForm();await loadRoutines()}catch(e){alert('Could not save routine: '+e.message)}}
-async function editRoutine(id){const rows=await api('/api/v1/routines');const r=rows.find(x=>x.id===id);if(!r)return;document.getElementById('routineId').value=r.id;document.getElementById('title').value=r.title;setTime12(r.time);document.getElementById('track').value=r.track;document.getElementById('prompt').value=r.prompt;setDays(r.days);document.getElementById('formTitle').textContent='Edit routine #'+r.id;window.scrollTo({top:document.getElementById('routineForm').getBoundingClientRect().top+scrollY-20,behavior:'smooth'})}
+async function saveRoutine(e){
+  e.preventDefault();
+  try{
+    const rid=document.getElementById('routineId').value;
+    const title=document.getElementById('title').value.trim();
+    const prompt=document.getElementById('prompt').value.trim();
+    const days=selectedDays();
+    const track=Number(document.getElementById('track').value);
+    const time=getTime24();
+    if(!title) throw new Error('Enter a routine name.');
+    if(!prompt) throw new Error('Enter the reminder message.');
+    if(!days.length) throw new Error('Select at least one repeat day.');
+    if(!Number.isInteger(track)||track<1||track>99) throw new Error('MP3 track must be between 1 and 99.');
+    const data={title,time,track,prompt,days,enabled:true};
+    await api(rid?'/api/v1/routines/'+rid:'/api/v1/routines',{method:rid?'PUT':'POST',body:JSON.stringify(data)});
+    resetForm();await loadRoutines();
+    alert('Routine saved for '+formatTime12(time)+' IST.');
+  }catch(err){alert('Could not save routine: '+err.message)}
+}
+async function editRoutine(id){
+  try{
+    const rows=await api('/api/v1/routines');const r=rows.find(x=>Number(x.id)===Number(id));
+    if(!r) throw new Error('Routine not found.');
+    document.getElementById('routineId').value=r.id;
+    document.getElementById('title').value=r.title||'';
+    setTime12(r.time);
+    document.getElementById('track').value=r.track;
+    document.getElementById('prompt').value=r.prompt||'';
+    setDays(Array.isArray(r.days)?r.days:[]);
+    document.getElementById('formTitle').textContent='Edit routine #'+r.id;
+    window.scrollTo({top:document.getElementById('routineForm').getBoundingClientRect().top+window.scrollY-20,behavior:'smooth'});
+  }catch(err){alert('Could not open routine: '+err.message)}
+}
 async function toggleRoutine(id,enabled){const rows=await api('/api/v1/routines');const r=rows.find(x=>x.id===id);if(!r)return;await api('/api/v1/routines/'+id,{method:'PUT',body:JSON.stringify({...r,enabled})});loadRoutines()}
 async function deleteRoutine(id){if(!confirm('Delete this routine?'))return;await api('/api/v1/routines/'+id,{method:'DELETE'});loadRoutines()}
 let historyMode='activity',historyRows=[];
