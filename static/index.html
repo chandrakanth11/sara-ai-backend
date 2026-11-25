@@ -51,7 +51,7 @@ button.danger{background:linear-gradient(110deg,#65152f,#31142e)!important;borde
 @media(prefers-reduced-motion:no-preference){.card,.hero,.auth{animation:saraIn .65s ease both}.card:nth-of-type(2){animation-delay:.06s}.card:nth-of-type(3){animation-delay:.12s}button{transition:all .2s ease}@keyframes saraIn{from{opacity:.55;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}}
 @media(max-width:600px){.hero:before,.auth:before{display:none}}
 
-.time12{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;width:100%;min-width:0}.time12 input{flex:1 1 76px;width:76px;min-width:64px;max-width:100%;text-align:center;padding-left:7px;padding-right:7px}.time12 select{flex:0 0 82px;width:82px;min-width:82px;background:#070e1d;color:var(--text);border:1px solid #29435e;border-radius:10px;padding:12px;font:inherit}.sensor-values{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:6px;margin-top:6px}.sensor-values span{display:block;padding:7px 9px;background:#0a1728;border:1px solid #29435e;border-radius:8px;font-size:12px}</style></head><body class="locked">
+.time12{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;width:100%;min-width:0}.time12 .time-part{height:52px;min-width:0;text-align:center;padding:10px 5px;background:#070e1d;color:var(--text);border:1px solid #29435e;border-radius:10px;font:inherit;cursor:pointer}.time12 .hour-part{flex:0 0 76px;width:76px}.time12 .minute-part{flex:0 0 82px;width:82px}.time12 .period-part{flex:0 0 82px;width:82px}.sensor-values{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:6px;margin-top:6px}.sensor-values span{display:block;padding:7px 9px;background:#0a1728;border:1px solid #29435e;border-radius:8px;font-size:12px}</style></head><body class="locked">
 <div id="loginScreen" class="login-screen"><form class="login-card" onsubmit="parentLogin(event)">
 <h2>CEO / Admin access</h2><p class="muted">Project administrator sign-in. Use the existing master token to access all devices, parent accounts and system data.</p>
 <label for="parentToken">CEO / Admin master token</label><input id="parentToken" type="password" autocomplete="current-password" required>
@@ -72,7 +72,7 @@ button.danger{background:linear-gradient(110deg,#65152f,#31142e)!important;borde
 <input type="hidden" id="routineId">
 <div class="formgrid">
 <div><label>Routine name</label><input id="title" required maxlength="80" placeholder="Brush teeth"></div>
-<div><label>Time (IST · Asia/Kolkata)</label><div class="time12"><input id="timeHour" type="number" min="1" max="12" value="7" required aria-label="Hour"><span>:</span><input id="timeMinute" type="number" min="0" max="59" value="15" required aria-label="Minute"><select id="timePeriod" aria-label="AM or PM"><option>AM</option><option>PM</option></select></div></div>
+<div><label>Time (IST · Asia/Kolkata)</label><div class="time12" aria-label="Routine time"><select id="timeHour" class="time-part hour-part" aria-label="Hour" required></select><span>:</span><select id="timeMinute" class="time-part minute-part" aria-label="Minute" required></select><select id="timePeriod" class="time-part period-part" aria-label="AM or PM"><option value="AM">AM</option><option value="PM">PM</option></select></div></div>
 <div><label>MP3 track number</label><input id="track" type="number" min="1" max="99" required value="2"></div>
 </div>
 <label>What Sara should say (OLED text) / reminder</label><input id="prompt" required maxlength="240" placeholder="Time to brush your teeth, little star!">
@@ -136,6 +136,13 @@ function timeTo24(hour,minute,period){
   const h24=(h12%12)+(p==='PM'?12:0);
   return String(h24).padStart(2,'0')+':'+String(m).padStart(2,'0');
 }
+function initTimeControls(){
+  const hour=document.getElementById('timeHour');
+  const minute=document.getElementById('timeMinute');
+  hour.innerHTML=Array.from({length:12},(_,i)=>{const n=i+1;return `<option value="${n}">${String(n).padStart(2,'0')}</option>`}).join('');
+  minute.innerHTML=Array.from({length:60},(_,i)=>`<option value="${String(i).padStart(2,'0')}">${String(i).padStart(2,'0')}</option>`).join('');
+  hour.value='7';minute.value='15';
+}
 function setTime12(value){
   const t=parseRoutineTime(value||'07:15');
   document.getElementById('timeHour').value=String(t.hour%12||12);
@@ -194,6 +201,7 @@ function csvCell(v){return '"'+String(v??'').replace(/"/g,'""')+'"'}
 function downloadText(name,content,type){const blob=new Blob([content],{type});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=name;a.click();URL.revokeObjectURL(url)}
 function exportHistory(){if(!historyRows.length){alert('There are no records to export for this filter.');return}if(historyMode==='activity'){const rows=[['id','device_id','event','detail','created_at'],...historyRows.map(x=>[x.id,x.device_id,x.event,x.detail,x.created_at])];downloadText('sara-device-activity.csv',rows.map(r=>r.map(csvCell).join(',')).join('\r\n'),'text/csv;charset=utf-8')}else{const body=historyRows.map(x=>`${x.created_at} [${x.level}] ${x.message}`).join('\r\n');downloadText('sara-esp32-serial-output.txt',body,'text/plain;charset=utf-8')}}
 async function shareHistory(){if(!historyRows.length){alert('There are no records to share for this filter.');return}const textBody=historyMode==='activity'?historyRows.map(x=>`${x.created_at} | ${x.event} | ${x.detail||''}`).join('\n'):historyRows.map(x=>`${x.created_at} [${x.level}] ${x.message}`).join('\n');const title=historyMode==='activity'?'Sara AI device activity':'Sara AI ESP32 Serial Output';const payload={title,text:title+'\n'+textBody};try{if(navigator.share)await navigator.share(payload);else if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(payload.text);alert('History copied. Paste it into WhatsApp, email, or a document.')}else{downloadText('sara-history-share.txt',payload.text,'text/plain');alert('Sharing is unavailable in this browser, so a text file was exported.')}}catch(e){if(e.name!=='AbortError')alert('Could not share: '+e.message)}}
+initTimeControls();
 let adminSelectedDevice="ESP32_001";let dashboardStarted=false;function startDashboard(){if(dashboardStarted)return;dashboardStarted=true;loadRoutines();refreshStatus();refreshHistory();loadAdminParents();loadAdminDevices();refreshAdminGPS();setInterval(refreshStatus,10000);setInterval(refreshHistory,20000);setInterval(refreshAdminGPS,15000)}checkParentSession();
 
 async function refreshAdminGPS(){try{const l=await api('/api/v1/admin/devices/'+encodeURIComponent(adminSelectedDevice)+'/location');if(!l||!l.gps_fix||l.latitude==null||l.longitude==null){document.getElementById('adminGpsBadge').textContent='NO GPS FIX';document.getElementById('adminGpsSummary').textContent=adminSelectedDevice+' · No current GPS fix. Last known coordinates are not shown as live.';document.getElementById('adminGpsMap').textContent='Live map unavailable — waiting for GPS telemetry.';document.getElementById('adminGpsCoords').textContent=l&&l.updated_at?'Last device update: '+l.updated_at:'';return}const lat=Number(l.latitude),lon=Number(l.longitude);document.getElementById('adminGpsBadge').textContent='GPS FIX ACTIVE';document.getElementById('adminGpsSummary').textContent=adminSelectedDevice+' · Satellites: '+(l.satellites??'—')+' · Updated: '+formatIST(l.updated_at||'—');document.getElementById('adminGpsCoords').textContent=lat.toFixed(6)+', '+lon.toFixed(6);document.getElementById('adminGpsMap').innerHTML=`<iframe title="SARA device GPS map" style="width:100%;height:300px;border:1px solid #31506d;border-radius:12px" loading="lazy" src="https://www.openstreetmap.org/export/embed.html?bbox=${lon-.01}%2C${lat-.01}%2C${lon+.01}%2C${lat+.01}&layer=mapnik&marker=${lat}%2C${lon}"></iframe>`}catch(e){document.getElementById('adminGpsSummary').textContent='Could not load GPS: '+e.message}}
