@@ -9,7 +9,7 @@ import secrets
 import hashlib
 import re
 import httpx
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
@@ -82,8 +82,11 @@ def init_db():
             scheduled_date TEXT NOT NULL, title TEXT NOT NULL,
             prompt TEXT NOT NULL, track INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'due',
-            created_at TEXT NOT NULL, delivered_at TEXT, completed_at TEXT,
+            created_at TEXT NOT NULL, delivered_at TEXT, completed_at TEXT, missed_at TEXT,
             UNIQUE(routine_id, scheduled_date))""")
+        run_columns = {row[1] for row in con.execute("PRAGMA table_info(routine_runs)").fetchall()}
+        if "missed_at" not in run_columns:
+            con.execute("ALTER TABLE routine_runs ADD COLUMN missed_at TEXT")
         con.execute("CREATE INDEX IF NOT EXISTS idx_routine_runs_device_status ON routine_runs(device_id,status)")
         routine_columns = {row[1] for row in con.execute("PRAGMA table_info(routines)").fetchall()}
         if "parent_id" not in routine_columns:
@@ -693,7 +696,24 @@ async def scheduler_loop():
             date_key = current.date().isoformat()
             minute_key = current.strftime("%H:%M")
             weekday = current.weekday()
+            # Close unfinished occurrences 15 minutes after their due time.
+            cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+            missed_at = datetime.now(timezone.utc).isoformat()
             with db() as con:
+                expired = con.execute(
+                    """UPDATE routine_runs SET status='missed', missed_at=?
+                       WHERE status IN ('due','queued','delivered') AND created_at<=?""",
+                    (missed_at, cutoff),
+                )
+                if expired.rowcount:
+                    missed_rows = con.execute(
+                        "SELECT device_id,title,routine_id,id FROM routine_runs WHERE status='missed' AND missed_at=?",
+                        (missed_at,),
+                    ).fetchall()
+                    for missed in missed_rows:
+                        log_event(missed['device_id'], 'routine_missed',
+                                  f"{missed['title']} | routine_id={missed['routine_id']} | run_id={missed['id']} | 15-minute DONE window expired")
+                con.commit()
                 routines = con.execute(
                     "SELECT * FROM routines WHERE enabled=1 AND at_time=?", (minute_key,)
                 ).fetchall()
@@ -1383,7 +1403,7 @@ def parent_device_routine_runs(device_id: str, request: Request, limit: int = 50
     with db() as con:
         rows = con.execute(
             """SELECT id AS run_id,routine_id,scheduled_date,title,track,status,
-                      created_at,delivered_at,completed_at
+                      created_at,delivered_at,completed_at,missed_at
                FROM routine_runs WHERE device_id=?
                ORDER BY scheduled_date DESC,id DESC LIMIT ?""",
             (device_id, max(1, min(limit, 100))),
@@ -1677,15 +1697,18 @@ async def device_ws(ws: WebSocket, device_id: str):
                             (routine_id, device_id),
                         ).fetchone()
                     if run_row:
-                        if run_row["status"] != "completed":
-                            con.execute(
+                        title = run_row["title"]
+                        if run_row["status"] == "completed":
+                            completed = True  # Idempotent acknowledgement for a repeated DONE packet.
+                        elif run_row["status"] in ("due", "queued", "delivered"):
+                            cur = con.execute(
                                 """UPDATE routine_runs SET status='completed', completed_at=?
-                                   WHERE id=? AND device_id=?""",
+                                   WHERE id=? AND device_id=? AND status IN ('due','queued','delivered')""",
                                 (datetime.now(timezone.utc).isoformat(), run_row["id"], device_id),
                             )
                             con.commit()
-                        completed = True
-                        title = run_row["title"]
+                            completed = cur.rowcount == 1
+                        # MISSED is terminal: a late DONE cannot turn it into COMPLETED.
                     else:
                         title = "Unknown or inactive routine"
 
