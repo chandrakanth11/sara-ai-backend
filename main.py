@@ -311,7 +311,7 @@ async def flush_pending(device_id: str, ws: WebSocket):
             if payload.get("type") in ("sara_text", "sara_action") and payload.get("text"):
                 await ws.send_json({"type": "sara_text", "text": str(payload["text"])[:240],
                                     "source": payload.get("source", "queued")})
-                if GEMINI_API_KEY and genai is not None and types is not None:
+                if has_tts_provider():
                     await send_pcm_stream(ws, device_id, str(payload["text"])[:240], payload.get("source", "queued"))
             else:
                 await ws.send_text(row["payload"])
@@ -852,7 +852,7 @@ async def _deliver_sara_text(device_id: str, reply: str, source: str, **extra):
         return False
     await ws.send_json(payload)
     log_event(device_id, "voice_output_text", f"source={source}")
-    if GEMINI_API_KEY and genai is not None and types is not None:
+    if has_tts_provider():
         try:
             await send_pcm_stream(ws, device_id, reply, source)
         except Exception as exc:
@@ -1042,11 +1042,11 @@ def config():
     return {
         "device_id": DEVICE_ID,
         "websocket_path": f"/ws/voice/{DEVICE_ID}",
-        "ai_enabled": bool(GEMINI_API_KEY),
-        "ai_provider": "Google Gemini",
+        "ai_enabled": bool((GEMINI_API_KEY and genai is not None) or OPENAI_API_KEY),
+        "ai_provider": "Google Gemini primary with OpenAI fallback",
         "audio_input": "8kHz mono PCM WAV over authenticated WebSocket",
-        "audio_output": "DFPlayer prerecorded MP3; Gemini TTS test endpoint available for Phase 2",
-        "tts_enabled": bool(GEMINI_API_KEY and genai is not None and types is not None),
+        "audio_output": "Generated speech over WebSocket (Gemini primary, OpenAI fallback)",
+        "tts_enabled": has_tts_provider(),
         "tts_model": SARA_TTS_MODEL,
         "tts_voice": SARA_TTS_VOICE,
         "timezone": str(TIMEZONE),
@@ -1901,7 +1901,7 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
     log_event(device_id, "voice_input", f"transcribed={bool(transcript)}; mode={reply_mode}")
     await ws.send_json({"type": "voice_result", "transcript": transcript[:300], "text": reply[:240],
                         "mode": reply_mode, "track": track})
-    if GEMINI_API_KEY and genai is not None and types is not None:
+    if has_tts_provider():
         try:
             await send_pcm_stream(ws, device_id, reply, "voice")
         except Exception as exc:
