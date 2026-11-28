@@ -219,3 +219,38 @@ GPS points and event records only exist from the time the device/backend actuall
 - Parent Portal shows whether a phone number and Twilio SMS sender are configured, and provides a **Send test SMS** action with the resulting provider status. A Twilio `sent` status means Twilio accepted the message; carrier delivery can still fail and should be checked in Twilio message logs.
 - The streaming firmware sends a separate `device_event` for every physical DONE press. The backend records it as `done_button`, even if no scheduled routine is active. When a routine is active, the firmware additionally sends `routine_complete` and the backend records the routine completion/rejection separately.
 - SOS is recorded in the event feed and SOS history. Notification failures are retained in the `notifications` table and retried when Twilio configuration is available.
+
+
+## Hands-free SARA voice companion — implementation contract
+
+SARA is intended to be a voice-first wearable companion, not a manual chat application. The child-facing target flow is:
+
+1. The ESP32-side audio front end continuously monitors for the configured wake phrase (for example, “Hey SARA”).
+2. After wake-word detection, the device captures a short mono PCM utterance and sends it using the authenticated `/ws/voice/{device_id}` protocol (`audio_start`, binary PCM frames, `audio_end`).
+3. The backend transcribes/understands the utterance, applies parent conversation/learning controls, generates a short child-appropriate reply, and returns `voice_result` plus TTS `audio_start` / binary PCM / `audio_end`.
+4. The wearable plays the response, then returns to its local wake-word listening state.
+5. Independently, the backend scheduler announces parent/admin-assigned routines at their configured Asia/Kolkata times. Each occurrence has a unique routine run ID; the device must acknowledge only the active occurrence through the routine completion handshake.
+6. SOS remains a separate physical-button event and must not depend on wake-word, network, transcription, or AI availability.
+
+### Important release boundary
+
+The backend supports authenticated, turn-based PCM audio transport and generated speech. Its current documented audio protocol starts processing after the device sends `audio_end`. The existing documented firmware flow is START-button push-to-talk; the backend cannot itself make the ESP32 continuously listen or detect “Hey SARA”.
+
+**Do not mark hands-free wake-word operation as complete until the actual current ESP32 firmware implements and is tested for:**
+- a local wake-word detector or a verified low-power voice-activity/wake phrase implementation compatible with the exact ESP32 board and microphone;
+- capture beginning automatically after wake-word detection, without requiring START;
+- automatic return to wake listening after TTS playback, with echo/feedback suppression so SARA does not wake herself;
+- a bounded audio capture window and timeout, with a clear retry prompt when speech is not understood;
+- preservation of GPS, SOS, DONE, routine-run deduplication, OLED status and the existing physical wiring;
+- reconnect handling and tests proving scheduled announcements are delivered once, not repeated.
+
+A MAX4466 is an analog microphone front end, not a wake-word recognition processor. Wake-word detection must run on the device (or on a suitable dedicated audio processor); a server-side change alone cannot provide always-listening activation. The exact firmware source and board configuration are required before changing this path.
+
+### Existing backend behavior
+
+- Parent/admin routines are scheduled server-side using `SARA_TIMEZONE=Asia/Kolkata`.
+- Routine announcements are sent to the authenticated device socket and retained in the backend pending-command table when the device is disconnected.
+- Child speech is handled as a turn: the server waits for `audio_end`, processes the bounded PCM buffer, then generates the reply and speech audio.
+- Gemini is the primary configured AI/TTS path when available; OpenAI is the configured secondary provider when its API key is present.
+- The parent voice room is an optional parent-side communication/monitoring interface. It is not the child's primary interface and is not required for the wearable to speak its scheduled reminders.
+- A Render deployment being live confirms that the server build is deployed; it does not prove the ESP32 microphone, speaker, wake-word detector, or physical routine playback has passed hardware testing.
