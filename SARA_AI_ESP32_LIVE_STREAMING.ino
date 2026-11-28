@@ -372,6 +372,8 @@ void retryPendingSOS() {
 
 // ---------------- ROUTINE COMPLETION ----------------
 void sendRoutineDone() {
+  // Record every physical DONE press for the parent activity timeline.
+  sendDeviceEvent("done", "DONE button pressed");
   if (activeRoutineId <= 0 || activeRunId.length() == 0) {
     showStatus("No active routine", "Wait for reminder");
     Serial.println("DONE ignored: no active routine");

@@ -272,10 +272,11 @@ async def attempt_notification(notification_id: int):
         row = con.execute("SELECT * FROM notifications WHERE id=?", (notification_id,)).fetchone()
     if not row or row["status"] == "sent":
         return
-    if not PARENT_PHONE_NUMBERS or not TWILIO_ACCOUNT_SID or not TWILIO_AUTH_TOKEN:
+    sender_configured = bool(TWILIO_SMS_FROM if row["channel"] == "sms" else TWILIO_WHATSAPP_FROM)
+    if not TWILIO_ACCOUNT_SID or not TWILIO_AUTH_TOKEN or not sender_configured:
         with db() as con:
             con.execute("UPDATE notifications SET status='waiting_config',last_error=?,updated_at=? WHERE id=?",
-                         ("Configure Twilio and PARENT_PHONE_NUMBERS", datetime.now(timezone.utc).isoformat(), notification_id))
+                         ("Configure Twilio credentials and the matching sender number", datetime.now(timezone.utc).isoformat(), notification_id))
             con.commit()
         return
     try:
@@ -300,7 +301,7 @@ async def notification_retry_loop():
     while True:
         try:
             now = datetime.now(timezone.utc).isoformat()
-            if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and PARENT_PHONE_NUMBERS:
+            if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN:
                 with db() as con:
                     rows = con.execute("SELECT id FROM notifications WHERE status IN ('pending','retrying','waiting_config') AND attempts < 5 AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY id LIMIT 20", (now,)).fetchall()
             else:
@@ -312,6 +313,22 @@ async def notification_retry_loop():
         except Exception:
             log.exception("Notification retry loop failed")
         await asyncio.sleep(10)
+
+
+def notification_recipients(device_id: str) -> list[str]:
+    """Resolve SMS recipients from the parent account linked to this device.
+    PARENT_PHONE_NUMBERS remains a backwards-compatible fallback for admins.
+    """
+    recipients = set(PARENT_PHONE_NUMBERS)
+    try:
+        with db() as con:
+            rows = con.execute("""SELECT p.phone_number FROM guardian_devices d
+                JOIN guardian_parents p ON p.id=d.parent_id
+                WHERE d.device_id=? AND p.phone_number<>''""", (device_id,)).fetchall()
+        recipients.update(str(r["phone_number"]).strip() for r in rows if r["phone_number"])
+    except sqlite3.Error:
+        pass
+    return sorted(recipients)
 
 
 async def create_sos_alert(device_id: str, data: dict[str, Any]):
@@ -353,12 +370,15 @@ async def create_sos_alert(device_id: str, data: dict[str, Any]):
         body = ("SARA AI SOS ALERT\nA child has pressed the SOS button.\n"
                 f"Device: {device_id}\nTime (UTC): {created}\n{place_text}\n"
                 "Please contact the child immediately. This is an automated device alert.")
+        recipients = notification_recipients(device_id)
         with db() as con:
-            for channel in ("sms", "whatsapp"):
-                for recipient in PARENT_PHONE_NUMBERS:
-                    target = recipient if channel == "sms" else (recipient if recipient.startswith("whatsapp:") else "whatsapp:" + recipient)
+            for recipient in recipients:
+                con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
+                             (alert_id, device_id, "sms", recipient, body, created, created))
+                if TWILIO_WHATSAPP_FROM:
+                    target = recipient if recipient.startswith("whatsapp:") else "whatsapp:" + recipient
                     con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
-                                 (alert_id, device_id, channel, target, body, created, created))
+                                 (alert_id, device_id, "whatsapp", target, body, created, created))
             con.commit()
         log_event(device_id, "sos_alert", f"alert_id={alert_id}; location_available={has_fix}")
         with db() as con:
@@ -693,8 +713,8 @@ async def respond_to_device_event(device_id: str, event: str, detail: str = ""):
         log_event(device_id, "listening_started", detail or "Push-to-talk started")
         return
     elif event == "done":
-        # DONE must complete the active scheduled routine, never play a fixed MP3.
-        log_event(device_id, "done_without_active_routine", detail or "DONE pressed without an active routine")
+        # Every physical press is visible in history, even if no routine is active.
+        log_event(device_id, "done_button", detail or "DONE button pressed")
         return
     elif event == "sos":
         reply, track, mode = "I heard you. Please go to a trusted grown-up now.", TRACKS["sos"], "safety"
@@ -872,7 +892,7 @@ def config():
             "sos_channels": ["sms", "whatsapp"],
             "parent_dashboard_token_configured": bool(PARENT_DASHBOARD_TOKEN),
             "device_auth_configured": bool(DEVICE_AUTH_TOKEN),
-            "notification_provider_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM and TWILIO_WHATSAPP_FROM and PARENT_PHONE_NUMBERS),
+            "notification_provider_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM and notification_recipients(DEVICE_ID)),
         },
     }
 
@@ -972,7 +992,7 @@ def parent_safety(request: Request):
         "sos_alerts": [dict(r) for r in alerts],
         "notifications": [dict(r) for r in notices],
         "notification_setup": {
-            "parent_numbers_configured": bool(PARENT_PHONE_NUMBERS),
+            "parent_numbers_configured": bool(notification_recipients(DEVICE_ID)),
             "twilio_sms_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM),
             "twilio_whatsapp_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_FROM),
         },
@@ -991,17 +1011,16 @@ def parent_location_history(request: Request, limit: int = 100):
 @app.post("/api/v1/parent/notifications/test")
 async def parent_notification_test(request: Request):
     _require_admin(request)
-    if not PARENT_PHONE_NUMBERS:
-        raise HTTPException(503, "Set PARENT_PHONE_NUMBERS in the server environment")
+    recipients = notification_recipients(DEVICE_ID)
+    if not recipients:
+        raise HTTPException(503, "Add a parent mobile number in the Parent Portal or set PARENT_PHONE_NUMBERS")
     test_id = f"test-{int(datetime.now(timezone.utc).timestamp())}"
     now = datetime.now(timezone.utc).isoformat()
     body = "SARA AI TEST MESSAGE\nParent safety notifications are configured. This is a test, not an emergency."
     with db() as con:
-        for channel in ("sms", "whatsapp"):
-            for recipient in PARENT_PHONE_NUMBERS:
-                target = recipient if channel == "sms" else (recipient if recipient.startswith("whatsapp:") else "whatsapp:" + recipient)
-                con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
-                             (test_id, DEVICE_ID, channel, target, body, now, now))
+        for recipient in recipients:
+            con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
+                         (test_id, DEVICE_ID, "sms", recipient, body, now, now))
         con.commit()
         ids = [r["id"] for r in con.execute("SELECT id FROM notifications WHERE alert_id=?", (test_id,)).fetchall()]
     for notification_id in ids:
@@ -1120,7 +1139,10 @@ def ensure_guardian_tables():
         con.execute("""CREATE TABLE IF NOT EXISTS guardian_parents (
             id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL)""")
+            phone_number TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)""")
+        parent_columns = {row[1] for row in con.execute("PRAGMA table_info(guardian_parents)").fetchall()}
+        if "phone_number" not in parent_columns:
+            con.execute("ALTER TABLE guardian_parents ADD COLUMN phone_number TEXT NOT NULL DEFAULT ''")
         con.execute("""CREATE TABLE IF NOT EXISTS guardian_sessions (
             token_hash TEXT PRIMARY KEY, role TEXT NOT NULL, parent_id INTEGER,
             expires_at TEXT NOT NULL, created_at TEXT NOT NULL)""")
@@ -1246,14 +1268,17 @@ def parent_register(payload: dict):
     username = str(payload.get("username", "")).strip().lower()
     password = str(payload.get("password", ""))
     display_name = str(payload.get("display_name", "")).strip()[:100]
+    phone_number = str(payload.get("phone_number", "")).strip()
+    if not re.fullmatch(r"\+[1-9]\d{7,14}", phone_number):
+        raise HTTPException(400, "Enter a mobile number in international format, e.g. +919876543210")
     if not re.fullmatch(r"[a-z0-9_.-]{3,40}", username):
         raise HTTPException(400, "Username must be 3–40 characters (letters, numbers, dot, underscore or hyphen)")
     if len(password) < 8 or len(password) > 128:
         raise HTTPException(400, "Password must be 8–128 characters")
     try:
         with db() as con:
-            con.execute("INSERT INTO guardian_parents(username,password_hash,display_name,created_at) VALUES(?,?,?,?)",
-                        (username, _password_hash(password), display_name, _utcnow().isoformat()))
+            con.execute("INSERT INTO guardian_parents(username,password_hash,display_name,phone_number,created_at) VALUES(?,?,?,?,?)",
+                        (username, _password_hash(password), display_name, phone_number, _utcnow().isoformat()))
             con.commit()
     except sqlite3.IntegrityError:
         raise HTTPException(409, "That username is already registered")
@@ -1279,10 +1304,22 @@ def parent_account_session(request: Request):
     if not row:
         return {"authenticated": False}
     with db() as con:
-        p = con.execute("SELECT username,display_name FROM guardian_parents WHERE id=?", (row["parent_id"],)).fetchone()
+        p = con.execute("SELECT username,display_name,phone_number FROM guardian_parents WHERE id=?", (row["parent_id"],)).fetchone()
     if not p:
         return {"authenticated": False}
-    return {"authenticated": True, "username": p["username"], "display_name": p["display_name"]}
+    return {"authenticated": True, "username": p["username"], "display_name": p["display_name"], "phone_number": p["phone_number"]}
+
+
+@app.put("/api/v1/parent/account/phone")
+def parent_update_phone(payload: dict, request: Request):
+    parent = _require_parent_account(request)
+    phone = str(payload.get("phone_number", "")).strip()
+    if not re.fullmatch(r"\+[1-9]\d{7,14}", phone):
+        raise HTTPException(400, "Enter a mobile number in international format, e.g. +919876543210")
+    with db() as con:
+        con.execute("UPDATE guardian_parents SET phone_number=? WHERE id=?", (phone, parent["parent_id"]))
+        con.commit()
+    return {"ok": True, "phone_number": phone}
 
 
 @app.post("/api/v1/parent/account/logout")
@@ -1392,6 +1429,43 @@ def _parent_owns(request: Request, device_id: str):
 def parent_device_location(device_id: str, request: Request):
     _parent_owns(request,device_id)
     return current_location(device_id)
+
+
+@app.get("/api/v1/parent/devices/{device_id}/notification-status")
+def parent_notification_status(device_id: str, request: Request):
+    _parent_owns(request, device_id)
+    recipients = notification_recipients(device_id)
+    with db() as con:
+        rows = con.execute("""SELECT channel,recipient,status,attempts,last_error,provider_sid,updated_at
+            FROM notifications WHERE device_id=? ORDER BY id DESC LIMIT 20""", (device_id,)).fetchall()
+    return {
+        "parent_phone_configured": bool(recipients),
+        "twilio_sms_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM),
+        "recipient_count": len(recipients),
+        "notifications": [dict(r) for r in rows],
+    }
+
+
+@app.post("/api/v1/parent/devices/{device_id}/notifications/test")
+async def parent_test_notification(device_id: str, request: Request):
+    _parent_owns(request, device_id)
+    recipients = notification_recipients(device_id)
+    if not recipients:
+        raise HTTPException(503, "Save a parent mobile number in the Parent Portal first")
+    test_id = f"test-{device_id}-{secrets.token_hex(6)}"
+    now = _utcnow().isoformat()
+    body = "SARA AI TEST SMS\nParent SOS notifications are configured. This is a test, not an emergency."
+    with db() as con:
+        for recipient in recipients:
+            con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
+                         (test_id, device_id, "sms", recipient, body, now, now))
+        con.commit()
+        ids = [r["id"] for r in con.execute("SELECT id FROM notifications WHERE alert_id=?", (test_id,)).fetchall()]
+    for notification_id in ids:
+        await attempt_notification(int(notification_id))
+    with db() as con:
+        result = [dict(r) for r in con.execute("SELECT channel,recipient,status,last_error,provider_sid FROM notifications WHERE alert_id=?", (test_id,)).fetchall()]
+    return {"ok": True, "notifications": result}
 
 
 @app.get("/api/v1/parent/devices/{device_id}/sos")

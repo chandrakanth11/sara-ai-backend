@@ -165,3 +165,13 @@ Set `GEMINI_API_KEY` in Render environment variables. Keep `DEVICE_AUTH_TOKEN` s
 Parent-account users can call `GET /api/v1/parent/devices/{device_id}/history` for one unified, ownership-checked timeline across device events, GPS location points, SOS alerts, routine run states, mood check-ins and learning activity. Optional `from_date`, `to_date`, `event`, and `limit` query parameters filter the records. The parent portal now displays this history and exports filtered records as CSV or JSON. Raw microphone recordings and child voice transcripts are not stored in this history by default.
 
 GPS points and event records only exist from the time the device/backend actually sent them; the update cannot reconstruct telemetry that was never uploaded. ESP32 Serial Monitor text also cannot be recovered unless firmware sends it to the backend.
+
+
+## SOS SMS + physical button activity (updated)
+
+- Parent account registration now collects an international-format mobile number (E.164, e.g. `+919876543210`). Existing parents can update it in Parent Portal → Emergency SMS destination.
+- SOS notifications resolve recipients from the parent account linked to that device. `PARENT_PHONE_NUMBERS` remains an optional admin fallback.
+- Configure `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_SMS_FROM` in Render. `TWILIO_SMS_FROM` must be a Twilio SMS-capable sender approved for the account/region. Do not put credentials in firmware or Git.
+- Parent Portal shows whether a phone number and Twilio SMS sender are configured, and provides a **Send test SMS** action with the resulting provider status. A Twilio `sent` status means Twilio accepted the message; carrier delivery can still fail and should be checked in Twilio message logs.
+- The streaming firmware sends a separate `device_event` for every physical DONE press. The backend records it as `done_button`, even if no scheduled routine is active. When a routine is active, the firmware additionally sends `routine_complete` and the backend records the routine completion/rejection separately.
+- SOS is recorded in the event feed and SOS history. Notification failures are retained in the `notifications` table and retried when Twilio configuration is available.
