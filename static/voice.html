@@ -1,74 +1,79 @@
 <!doctype html>
-<html lang="en">
-<head>
+<html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#090d18"><title>SARA Voice</title>
+<meta name="theme-color" content="#090d18"><title>SARA Live Voice Room</title>
 <style>
-:root{color-scheme:dark;--bg:#090d18;--panel:#111a2b;--line:#25334c;--muted:#9aabc4;--accent:#8b9cff;--mint:#72e4c2}
+:root{color-scheme:dark;--bg:#090d18;--panel:#111a2b;--line:#25334c;--muted:#9aabc4;--mint:#72e4c2}
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -10%,#1d2c50 0,transparent 55%),var(--bg);color:#f4f7ff;font:16px/1.5 system-ui,-apple-system,sans-serif;min-height:100vh}
 main{width:min(760px,100%);margin:auto;padding:24px 18px calc(32px + env(safe-area-inset-bottom))}
-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:26px} .brand{font-weight:750;letter-spacing:.14em}.brand span{color:var(--mint)}a{color:#c5d0ff;text-decoration:none}
+header{display:flex;align-items:center;justify-content:space-between;margin-bottom:26px}.brand{font-weight:750;letter-spacing:.14em}.brand span{color:var(--mint)}a{color:#c5d0ff;text-decoration:none}
 h1{font-size:clamp(28px,6vw,42px);line-height:1.12;margin:12px 0 8px}p{color:var(--muted);margin:0}
 .panel{background:#111a2beF;border:1px solid var(--line);border-radius:22px;padding:18px;margin-top:18px;box-shadow:0 16px 50px #0003}
 label{display:block;color:#c5d0e8;font-size:13px;font-weight:650;margin-bottom:7px}
-input,select{width:100%;padding:13px 14px;border:1px solid var(--line);border-radius:12px;background:#0b1220;color:white;font:inherit;min-width:0}
+input{width:100%;padding:13px 14px;border:1px solid var(--line);border-radius:12px;background:#0b1220;color:white;font:inherit;min-width:0}
 .row{display:flex;gap:10px;align-items:center}.row>*{flex:1}
 button{border:0;border-radius:14px;padding:13px 16px;font:inherit;font-weight:700;cursor:pointer;background:#293752;color:white}
-button.primary{background:linear-gradient(135deg,#8296ff,#9a86ff);color:#080d1b}
-button:disabled{opacity:.45;cursor:not-allowed}.small{font-size:13px;color:var(--muted)}
-.status{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--muted);margin-bottom:14px}.dot{width:9px;height:9px;border-radius:50%;background:#73809a}.dot.live{background:var(--mint);box-shadow:0 0 14px var(--mint)}
+button.primary{background:linear-gradient(135deg,#8296ff,#9a86ff);color:#080d1b}button:disabled{opacity:.45;cursor:not-allowed}
+.small{font-size:13px;color:var(--muted)}.status{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--muted);margin-bottom:14px}
+.dot{width:9px;height:9px;border-radius:50%;background:#73809a}.dot.live{background:var(--mint);box-shadow:0 0 14px var(--mint)}
 #orb{width:150px;height:150px;border-radius:50%;margin:16px auto 18px;background:radial-gradient(circle at 35% 30%,#d1d9ff,#8b9cff 28%,#4c5ca4 62%,#1b2949);box-shadow:0 0 45px #7f91ff55,inset 0 0 25px #fff5;display:grid;place-items:center;transition:.25s}
 #orb:after{content:"S";font-size:54px;font-weight:800;color:#111a35}#orb.listening{animation:pulse 1.4s infinite}#orb.speaking{box-shadow:0 0 60px #72e4c288}
 @keyframes pulse{50%{transform:scale(1.055);box-shadow:0 0 70px #8b9cffaa}}
 .controls{display:grid;grid-template-columns:1fr 1fr;gap:10px}.controls button:first-child{grid-column:1/-1}
-#conversation{display:flex;flex-direction:column;gap:12px;max-height:380px;overflow:auto}
-.msg{max-width:90%;padding:12px 14px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere}.user{align-self:flex-end;background:#293b61}.assistant{align-self:flex-start;background:#1a2940;border:1px solid #2b3c58}
-.hidden{display:none!important}.field{margin-bottom:12px}.foot{margin-top:16px;text-align:center;font-size:12px;color:#7f90aa}
+#conversation{display:flex;flex-direction:column;gap:12px;max-height:420px;overflow:auto}
+.msg{max-width:92%;padding:12px 14px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere}
+.parent{align-self:flex-end;background:#293b61}.child{align-self:flex-start;background:#203b3b;border:1px solid #2d5a55}.assistant{align-self:flex-start;background:#1a2940;border:1px solid #2b3c58}
+.foot{margin-top:16px;text-align:center;font-size:12px;color:#7f90aa}
 @media(min-width:600px){main{padding-top:38px}.panel{padding:22px}}
-</style></head>
-<body><main>
-<header><div class="brand">SARA <span>AI</span></div><a href="/">← Dashboard</a></header>
-<h1>Talk to SARA.</h1><p>Your voice-first AI companion. Speak naturally, interrupt replies, and keep the conversation flowing.</p>
+</style></head><body><main>
+<header><div class="brand">SARA <span>AI</span></div><a href="/parent">← Parent Portal</a></header>
+<h1>Live SARA connection.</h1><p>Talk to SARA from your phone. Messages and replies are relayed to the linked wearable, and your child's recognized words appear here while this room is connected.</p>
 <section class="panel">
-<div class="field"><label for="apiKey">SARA API key</label><input id="apiKey" type="password" autocomplete="off" placeholder="sk_sara_…"><div class="small">Your key stays in this browser tab and is sent only to this SARA server.</div></div>
-<div class="row"><div class="field" style="flex:1"><label for="voice">Speaking voice</label><select id="voice"><option value="">System default</option></select></div><div class="field" style="flex:1"><label for="speed">Speech speed</label><select id="speed"><option value="0.92">Calm</option><option value="1">Normal</option><option value="1.12">Fast</option></select></div></div>
-<div class="status"><span class="dot" id="dot"></span><span id="status">Ready when you are</span></div>
+<div class="row"><div style="flex:1"><label for="device">Wearable device ID</label><input id="device" maxlength="100" autocomplete="off"></div><button class="primary" id="connect" style="flex:0 0 auto">Connect</button></div>
+<div class="status" style="margin-top:14px"><span class="dot" id="dot"></span><span id="status">Sign in through the Parent Portal, then connect.</span></div>
 <div id="orb" aria-label="SARA voice assistant"></div>
-<div class="controls"><button class="primary" id="talk">🎙️ Start listening</button><button id="stop">■ Stop / interrupt</button><button id="clear">Clear conversation</button></div>
-<div class="small" id="support" style="margin-top:12px"></div>
+<div class="controls"><button class="primary" id="talk">🎙️ Start listening</button><button id="stop">■ Stop / interrupt</button></div>
+<div class="small" style="margin-top:12px">Live relay only: this voice room does not save child transcripts or microphone recordings.</div>
 </section>
-<section class="panel"><div style="font-weight:700;margin-bottom:12px">Conversation</div><div id="conversation"><div class="msg assistant">Hi! I'm SARA. Tap Start listening and tell me what's on your mind.</div></div>
-<div class="row" style="margin-top:14px"><input id="typed" placeholder="Or type a message…" maxlength="500"><button class="primary" id="send" style="flex:0 0 auto">Send</button></div></section>
-<p class="foot">Microphone access is used only while listening. Audio is processed by your browser's speech recognition service; SARA receives the resulting text.</p>
-</main>
-<script>
-(()=> {
+<section class="panel"><div style="font-weight:700;margin-bottom:12px">Shared live conversation</div><div id="conversation"><div class="msg assistant">Hello! Connect your wearable to start talking with SARA.</div></div>
+<div class="row" style="margin-top:14px"><input id="typed" placeholder="Type a message to SARA…" maxlength="300"><button class="primary" id="send" style="flex:0 0 auto">Send</button></div></section>
+<p class="foot">Phone speech recognition uses your browser. The phone sends recognized text; the wearable sends its microphone audio to SARA's backend. Child audio itself is not streamed to the phone.</p>
+</main><script>
+(()=>{
 const $=id=>document.getElementById(id);
-const apiKey=$('apiKey'), talk=$('talk'), stop=$('stop'), dot=$('dot'), status=$('status'), orb=$('orb'), conv=$('conversation');
-apiKey.value=sessionStorage.getItem('sara_voice_key')||'';
-apiKey.addEventListener('change',()=>sessionStorage.setItem('sara_voice_key',apiKey.value.trim()));
+const device=$('device'),connect=$('connect'),talk=$('talk'),stop=$('stop'),dot=$('dot'),status=$('status'),orb=$('orb'),conv=$('conversation');
+const params=new URLSearchParams(location.search);device.value=params.get('device')||'ESP32_001';
 const Recognition=window.SpeechRecognition||window.webkitSpeechRecognition;
-let recognition=null,listening=false,continuous=false,busy=false,history=[],voices=[];
-function setState(s){status.textContent=s;dot.classList.toggle('live',['Listening…','SARA is speaking…','Thinking…'].includes(s));orb.classList.toggle('listening',s==='Listening…');orb.classList.toggle('speaking',s==='SARA is speaking…')}
+let socket=null,recognition=null,listening=false,continuous=false,busy=false;
+function setState(s,live=false){status.textContent=s;dot.classList.toggle('live',live);orb.classList.toggle('listening',s==='Listening…')}
 function add(role,text){const d=document.createElement('div');d.className='msg '+role;d.textContent=text;conv.appendChild(d);conv.scrollTop=conv.scrollHeight}
-function loadVoices(){voices=speechSynthesis.getVoices();const sel=$('voice');const old=sel.value;sel.innerHTML='<option value="">System default</option>';voices.forEach((v,i)=>{const o=document.createElement('option');o.value=String(i);o.textContent=v.name+' ('+v.lang+')';sel.appendChild(o)});sel.value=old}
-loadVoices();speechSynthesis.onvoiceschanged=loadVoices;
-if(!Recognition){$('support').textContent='Speech recognition is not available in this browser. You can still type messages and hear spoken replies. Try Chrome or Safari with microphone permissions.';talk.disabled=true}else{$('support').textContent='Allow microphone access when your browser asks. Tap Stop to interrupt SARA or end listening.'}
-function speak(text){return new Promise(resolve=>{if(!('speechSynthesis'in window)){resolve();return}speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);const v=$('voice').value;if(v!==''&&voices[Number(v)])u.voice=voices[Number(v)];u.rate=Number($('speed').value);u.onstart=()=>setState('SARA is speaking…');u.onend=()=>{setState('Ready when you are');resolve()};u.onerror=()=>{setState('Ready when you are');resolve()};speechSynthesis.speak(u)})}
-async function sendMessage(text){text=text.trim();if(!text||busy)return;if(!apiKey.value.trim()){setState('Add your SARA API key first');apiKey.focus();return}
-busy=true;talk.disabled=true;add('user',text);history.push({role:'user',content:text});setState('Thinking…');
-const context=history.slice(-6).map(m=>(m.role==='user'?'User: ':'SARA: ')+m.content).join('\n');
-try{const response=await fetch('/api/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiKey.value.trim()},body:JSON.stringify({message:context.slice(-470)})});
-const data=await response.json();if(!response.ok)throw new Error(data.detail||'Request failed ('+response.status+')');
-const reply=data.choices?.[0]?.message?.content||'I could not create a reply.';history.push({role:'assistant',content:reply});add('assistant',reply);await speak(reply);
-}catch(e){add('assistant','I had trouble connecting: '+e.message);setState('Connection error')}
-finally{busy=false;talk.disabled=!Recognition;if(continuous&&!busy)startRecognition()}
+function speak(text){if(!('speechSynthesis'in window))return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);u.rate=.95;u.onstart=()=>orb.classList.add('speaking');u.onend=()=>orb.classList.remove('speaking');u.onerror=()=>orb.classList.remove('speaking');speechSynthesis.speak(u)}
+function connectRoom(){
+ const id=device.value.trim();if(!id){setState('Enter the wearable device ID');return}
+ if(socket)socket.close();
+ const scheme=location.protocol==='https:'?'wss:':'ws:';
+ socket=new WebSocket(scheme+'//'+location.host+'/ws/parent/'+encodeURIComponent(id));
+ setState('Connecting to SARA…');
+ socket.onopen=()=>setState('Checking parent sign-in…');
+ socket.onmessage=e=>{let d;try{d=JSON.parse(e.data)}catch{return}
+  if(d.type==='parent_connected'){setState(d.device_connected?'Phone and wearable connected':'Phone connected · wearable offline; replies will queue',true);add('assistant','Secure parent session connected to '+id+'. '+(d.device_connected?'The wearable is online.':'The wearable is offline; messages will queue until it reconnects.'));return}
+  if(d.type==='child_message'){if(d.transcript)add('child','Child: '+d.transcript);if(d.reply){add('assistant','SARA: '+d.reply);speak(d.reply)}return}
+  if(d.type==='parent_message'){add('parent','You: '+d.message);add('assistant','SARA: '+d.reply);setState(d.device_connected?'SARA replied · sent to wearable':'SARA replied · queued for wearable',true);speak(d.reply);busy=false;return}
+  if(d.type==='voice_error')setState(d.message||'Voice room error');
+ };
+ socket.onerror=()=>setState('Could not connect. Sign in at /parent and try again.');
+ socket.onclose=e=>{setState(e.code===1008?'Parent sign-in required. Open /parent and sign in.':'Disconnected · tap Connect to retry');busy=false};
 }
-function startRecognition(){if(!Recognition||busy)return;try{recognition=new Recognition();recognition.lang='en-US';recognition.interimResults=false;recognition.continuous=false;recognition.onstart=()=>{listening=true;setState('Listening…');talk.textContent='🎙️ Listening…'};recognition.onresult=e=>{const t=e.results[e.results.length-1][0].transcript;listening=false;talk.textContent='🎙️ Start listening';sendMessage(t)};recognition.onerror=e=>{listening=false;talk.textContent='🎙️ Start listening';setState(e.error==='not-allowed'?'Microphone permission denied':'Could not hear you — try again')};recognition.onend=()=>{listening=false;talk.textContent='🎙️ Start listening';if(continuous&&!busy&&status.textContent==='Listening…')setState('Ready when you are')};recognition.start()}catch(e){setState('Microphone could not start')}}
-talk.addEventListener('click',()=>{if(!Recognition)return;continuous=true;if(listening){recognition.stop();return}speechSynthesis.cancel();startRecognition()});
-stop.addEventListener('click',()=>{continuous=false;if(recognition&&listening)recognition.stop();speechSynthesis.cancel();setState('Stopped');talk.textContent='🎙️ Start listening'});
+function sendMessage(text){text=text.trim();if(!text||busy)return;if(!socket||socket.readyState!==WebSocket.OPEN){setState('Connect the parent voice room first');return}
+ busy=true;setState('SARA is thinking…',true);socket.send(JSON.stringify({type:'parent_chat',message:text}));
+}
+function startRecognition(){if(!Recognition||busy||!socket||socket.readyState!==WebSocket.OPEN)return;try{recognition=new Recognition();recognition.lang='en-US';recognition.interimResults=false;recognition.continuous=false;recognition.onstart=()=>{listening=true;setState('Listening…',true);talk.textContent='🎙️ Listening…'};recognition.onresult=e=>{const t=e.results[e.results.length-1][0].transcript;listening=false;talk.textContent='🎙️ Start listening';sendMessage(t)};recognition.onerror=e=>{listening=false;talk.textContent='🎙️ Start listening';setState(e.error==='not-allowed'?'Microphone permission denied':'Could not hear you — try again')};recognition.onend=()=>{listening=false;talk.textContent='🎙️ Start listening';if(continuous&&!busy&&status.textContent==='Listening…')setState('Ready when you are',true)};recognition.start()}catch(e){setState('Microphone could not start')}}
+connect.addEventListener('click',connectRoom);
+talk.addEventListener('click',()=>{if(!Recognition){setState('Speech recognition unavailable; use the text box');return}continuous=true;if(listening){recognition.stop();return}speechSynthesis.cancel();startRecognition()});
+stop.addEventListener('click',()=>{continuous=false;if(recognition&&listening)recognition.stop();speechSynthesis.cancel();orb.classList.remove('speaking');setState('Stopped',!!socket&&socket.readyState===WebSocket.OPEN);talk.textContent='🎙️ Start listening'});
 $('send').addEventListener('click',()=>{const v=$('typed').value;$('typed').value='';sendMessage(v)});
 $('typed').addEventListener('keydown',e=>{if(e.key==='Enter')$('send').click()});
-$('clear').addEventListener('click',()=>{history=[];conv.innerHTML='';add('assistant',"Conversation cleared. What would you like to talk about?");speechSynthesis.cancel();setState('Ready when you are')});
+if(!Recognition)talk.title='Speech recognition is not supported here; use typed messages.';
+if(params.get('device'))connectRoom();
 })();
 </script></body></html>
