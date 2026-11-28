@@ -51,6 +51,7 @@ clients: dict[str, WebSocket] = {}
 client_lock = asyncio.Lock()
 scheduler_task = None
 notification_task = None
+# Per-connection PCM buffers for the chunked voice transport.
 
 
 @contextmanager
@@ -180,7 +181,14 @@ async def flush_pending(device_id: str, ws: WebSocket):
         ).fetchall()
     for row in rows:
         try:
-            await ws.send_text(row["payload"])
+            payload = json.loads(row["payload"])
+            if payload.get("type") in ("sara_text", "sara_action") and payload.get("text"):
+                await ws.send_json({"type": "sara_text", "text": str(payload["text"])[:240],
+                                    "source": payload.get("source", "queued")})
+                if GEMINI_API_KEY and genai is not None and types is not None:
+                    await send_pcm_stream(ws, device_id, str(payload["text"])[:240], payload.get("source", "queued"))
+            else:
+                await ws.send_text(row["payload"])
             with db() as con:
                 con.execute("DELETE FROM pending WHERE id=?", (row["id"],))
                 con.commit()
@@ -648,28 +656,35 @@ async def handle_child_transcript(device_id: str, transcript: str):
     log_event(device_id, "companion_chat", f"response_mode={mode}")
     return reply, track, mode
 
+async def _deliver_sara_text(device_id: str, reply: str, source: str, **extra):
+    payload = {"type": "sara_text", "text": str(reply)[:240], "source": source, **extra}
+    async with client_lock:
+        ws = clients.get(device_id)
+    if not ws:
+        with db() as con:
+            con.execute("INSERT INTO pending(device_id,payload,created_at) VALUES(?,?,?)",
+                        (device_id, json.dumps(payload, ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        return False
+    await ws.send_json(payload)
+    log_event(device_id, "voice_output_text", f"source={source}")
+    if GEMINI_API_KEY and genai is not None and types is not None:
+        try:
+            await send_pcm_stream(ws, device_id, reply, source)
+        except Exception as exc:
+            log.warning("Sara audio response failed: %s", type(exc).__name__)
+            await ws.send_json({"type": "voice_text_fallback", "text": str(reply)[:240]})
+    return True
+
+
 async def send_voice_response(device_id: str, reply: str, track: int, source: str, **extra):
-    """Send text and a local DFPlayer track command; no generated audio hardware required."""
-    payload = {
-        "type": "sara_action",
-        "action": "play_track",
-        "track": track,
-        "text": reply[:240],
-        "source": source,
-        **extra,
-    }
-    delivered = await deliver(device_id, payload)
-    log.info("Sent Sara text + DFPlayer track %s to %s (connected=%s)", track, device_id, delivered)
-    return delivered
+    """Deliver generated speech over the authenticated WebSocket; no DFPlayer tracks."""
+    return await _deliver_sara_text(device_id, reply, source, track=track, **extra)
 
 
 async def send_sara_action(device_id: str, reply: str, track: int, source: str, **extra):
-    payload = {
-        "type": "sara_action", "action": "play_track",
-        "track": track, "text": reply, "source": source,
-    }
-    payload.update(extra)
-    return await deliver(device_id, payload)
+    """Compatibility wrapper for routines; audio is generated, never a local MP3."""
+    return await _deliver_sara_text(device_id, reply, source, track=track, **extra)
 
 
 async def respond_to_device_event(device_id: str, event: str, detail: str = ""):
@@ -788,7 +803,7 @@ async def lifespan(app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Sara AI", version="4.2.0", lifespan=lifespan)
+app = FastAPI(title="Sara AI", version="4.3.0", lifespan=lifespan)
 
 
 class ChatRequest(BaseModel):
@@ -1411,6 +1426,38 @@ def parent_device_routine_runs(device_id: str, request: Request, limit: int = 50
     return [dict(row) for row in rows]
 
 
+@app.get("/api/v1/parent/devices/{device_id}/history")
+def parent_device_full_history(device_id: str, request: Request, from_date: str | None = None,
+                               to_date: str | None = None, event: str | None = None,
+                               limit: int = 1000):
+    """Unified, parent-authorized history across events, GPS, SOS and routine runs."""
+    _parent_owns(request, device_id)
+    limit = max(1, min(limit, 5000))
+    start = (from_date + "T00:00:00") if from_date else None
+    end = (to_date + "T23:59:59") if to_date else None
+    records: list[dict[str, Any]] = []
+    with db() as con:
+        queries = [
+            ("event", "SELECT id,event AS kind,detail AS description,created_at FROM events WHERE device_id=?", (device_id,)),
+            ("gps", "SELECT id,'gps_location' AS kind,printf('lat=%.6f lon=%.6f satellites=%s',latitude,longitude,COALESCE(satellites,'?')) AS description,updated_at AS created_at FROM location_history WHERE device_id=?", (device_id,)),
+            ("sos", "SELECT alert_id AS id,'sos_alert' AS kind,detail AS description,created_at FROM sos_alerts WHERE device_id=?", (device_id,)),
+            ("routine", "SELECT id,'routine_'||status AS kind,title||' | routine_id='||routine_id||' | run_id='||id AS description,COALESCE(completed_at,missed_at,delivered_at,created_at) AS created_at FROM routine_runs WHERE device_id=?", (device_id,)),
+            ("mood", "SELECT id,'mood_checkin' AS kind,mood AS description,created_at FROM mood_checkins WHERE device_id=?", (device_id,)),
+            ("learning", "SELECT id,'learning_activity' AS kind,activity||' / '||level AS description,created_at FROM learning_activity WHERE device_id=?", (device_id,)),
+        ]
+        for _, sql, args in queries:
+            rows = con.execute(sql, args).fetchall()
+            for row in rows:
+                item = dict(row)
+                if start and str(item.get("created_at", "")) < start: continue
+                if end and str(item.get("created_at", "")) > end: continue
+                if event and event not in (item.get("kind", ""), item.get("kind", "").replace("routine_", "")): continue
+                item["device_id"] = device_id
+                records.append(item)
+    records.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return records[:limit]
+
+
 # Parent-owned routine manager. Every routine is scoped to a wearable linked to that parent.
 class ParentRoutineRequest(BaseModel):
     title: str = Field(min_length=1, max_length=80)
@@ -1532,6 +1579,61 @@ def device_logs(limit: int = 100, x_parent_token: str | None = Header(default=No
 
 
 
+async def send_pcm_stream(ws: WebSocket, device_id: str, reply: str, source: str = "voice"):
+    """Send Sara TTS as framed PCM chunks over the already-authenticated socket.
+
+    TTS is synthesized per short response, then transported incrementally. This is
+    chunked playback transport (not token-by-token/live TTS synthesis).
+    """
+    wav_bytes = await generate_sara_speech(reply)
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+        if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+            raise ValueError("TTS output must be mono 16-bit PCM")
+        sample_rate = wav.getframerate()
+        pcm = wav.readframes(wav.getnframes())
+    await ws.send_json({"type": "audio_start", "codec": "pcm_s16le", "sample_rate": sample_rate,
+                        "channels": 1, "source": source, "text": reply[:240]})
+    chunk_bytes = 4096
+    for offset in range(0, len(pcm), chunk_bytes):
+        await ws.send_bytes(pcm[offset:offset + chunk_bytes])
+        await asyncio.sleep(0)
+    await ws.send_json({"type": "audio_end", "bytes": len(pcm)})
+    log_event(device_id, "voice_output", f"chunked_pcm bytes={len(pcm)} sample_rate={sample_rate}")
+
+
+async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, sample_rate: int):
+    """Transcribe one client-delimited utterance and return chunked TTS audio."""
+    fallback = "I couldn't hear that clearly. Please try again."
+    if len(pcm) < 6000 or len(pcm) > 64000 or sample_rate not in (8000, 16000):
+        await ws.send_json({"type": "voice_error", "message": "Audio length or sample rate is not supported."})
+        return
+    wav_io = io.BytesIO()
+    with wave.open(wav_io, "wb") as out:
+        out.setnchannels(1); out.setsampwidth(2); out.setframerate(sample_rate); out.writeframes(bytes(pcm))
+    wav_bytes = wav_io.getvalue()
+    # Existing recognizer expects 8 kHz. 16 kHz callers should currently send 8 kHz
+    # until a proper resampler is enabled; reject rather than mislabel audio.
+    if sample_rate != 8000:
+        await ws.send_json({"type": "voice_error", "message": "Current speech recognizer requires 8000 Hz mono PCM."})
+        return
+    transcript, fallback_text, fallback_track, mode = await understand_audio(wav_bytes)
+    if transcript:
+        reply, track, reply_mode = await handle_child_transcript(device_id, transcript)
+    else:
+        reply, track, reply_mode = fallback_text or fallback, fallback_track, mode
+    log_event(device_id, "voice_input", f"transcribed={bool(transcript)}; mode={reply_mode}")
+    await ws.send_json({"type": "voice_result", "transcript": transcript[:300], "text": reply[:240],
+                        "mode": reply_mode, "track": track})
+    if GEMINI_API_KEY and genai is not None and types is not None:
+        try:
+            await send_pcm_stream(ws, device_id, reply, "voice")
+        except Exception as exc:
+            log.warning("Chunked TTS failed: %s", type(exc).__name__)
+            await ws.send_json({"type": "voice_error", "message": "Speech playback is temporarily unavailable."})
+    else:
+        await ws.send_json({"type": "voice_text_fallback", "text": reply[:240]})
+
+
 @app.websocket("/ws/voice/{device_id}")
 async def device_ws(ws: WebSocket, device_id: str):
     await ws.accept()
@@ -1556,6 +1658,8 @@ async def device_ws(ws: WebSocket, device_id: str):
         clients[device_id] = ws
     log_event(device_id, "device_online", "Authenticated WebSocket connected")
     await flush_pending(device_id, ws)
+    pcm_buffer = bytearray()
+    pcm_sample_rate = 8000
     try:
         await ws.send_json({
             "type": "sara_action", "action": "display",
@@ -1566,19 +1670,12 @@ async def device_ws(ws: WebSocket, device_id: str):
             if packet.get("type") == "websocket.disconnect":
                 break
             if packet.get("bytes") is not None:
-                wav_bytes = packet["bytes"]
-                log.info("Received audio: %d bytes from %s", len(wav_bytes), device_id)
-                transcript, fallback_text, fallback_track, audio_mode = await understand_audio(wav_bytes)
-                if transcript:
-                    reply, track, mode = await handle_child_transcript(device_id, transcript)
+                chunk = packet["bytes"]
+                if len(pcm_buffer) + len(chunk) > 64000:
+                    pcm_buffer.clear()
+                    await ws.send_json({"type": "voice_error", "message": "Voice turn exceeded the 4-second buffer limit."})
                 else:
-                    reply, track, mode = fallback_text, fallback_track, audio_mode
-                await send_voice_response(
-                    device_id, reply, track, "voice",
-                    transcript=transcript, mode=mode,
-                )
-                if not transcript:
-                    log_event(device_id, "voice_input", "No clear transcript")
+                    pcm_buffer.extend(chunk)
                 continue
 
             raw = packet.get("text") or ""
@@ -1587,6 +1684,19 @@ async def device_ws(ws: WebSocket, device_id: str):
             except json.JSONDecodeError:
                 data = {"type": "chat", "message": raw}
             msg_type = data.get("type", "")
+
+            if msg_type == "audio_start":
+                pcm_buffer.clear()
+                pcm_sample_rate = int(data.get("sample_rate", 8000))
+                if pcm_sample_rate not in (8000, 16000):
+                    await ws.send_json({"type": "voice_error", "message": "Use 8000 or 16000 Hz mono PCM."})
+                else:
+                    await ws.send_json({"type": "audio_ready", "codec": "pcm_s16le", "sample_rate": pcm_sample_rate})
+                continue
+            elif msg_type == "audio_end":
+                await process_pcm_utterance(ws, device_id, pcm_buffer, pcm_sample_rate)
+                pcm_buffer.clear()
+                continue
 
             if msg_type in ("device_event", "event"):
                 event = str(data.get("event", "event"))[:50]

@@ -42,20 +42,19 @@ Sign in to the admin page using `PARENT_DASHBOARD_TOKEN`. From Admin controls, g
 - Parent account registration is open on the parent portal. Share device pairing codes only with the intended parent; each code expires after 30 minutes and can be used once.
 - The SQLite database stores parent accounts, sessions, pairing codes, routines, events and location history. Render's ephemeral filesystem can lose SQLite data after restarts/redeploys. For persistent production use, attach a persistent disk and set `SARA_DB_PATH` to a path on that disk, or migrate to managed PostgreSQL.
 - Free Render services may sleep. Do not rely on this prototype as the sole emergency notification or child-safety system.
-- Phase 2 TTS endpoint (`POST /api/v1/tts/test`) returns generated WAV for PC testing; it does not yet stream generated TTS audio to the ESP32.
-- The DFPlayer speaker wiring and existing ESP32 firmware are not changed by this backend update.
+- The current release adds chunked PCM WebSocket transport between the ESP32 and backend; see the protocol section below.
+- Use `SARA_AI_ESP32_LIVE_STREAMING.ino` for the current no-DFPlayer audio path. Older V2/V3 DFPlayer firmware files in this archive are retained as historical references only; do not flash them for this build.
 
 
 ## Time-based routine completion (v4.1)
 
 - Parent routine times are interpreted by the backend using `SARA_TIMEZONE`; keep this set to `Asia/Kolkata` for Indian Standard Time.
-- At the scheduled IST minute, the backend creates one unique routine-run record and sends its routine ID, run ID, message and selected MP3 track to the wearable.
-- The ESP32 plays that routine's selected local MP3 once. It persists the last played run ID so reconnects or restarts do not replay the same scheduled occurrence.
+- At the scheduled IST minute, the backend creates one unique routine-run record and sends its routine ID, run ID and reminder text to the wearable.
+- The current streaming firmware speaks reminder text through generated TTS over the WebSocket; it does not use local MP3 tracks.
 - The physical DONE button does not play a fixed MP3. It submits the active routine ID and run ID. The backend marks that exact occurrence completed and acknowledges it.
 - After the acknowledgement, the wearable clears the active routine and waits for the next scheduled routine. Pressing DONE when no routine is active does nothing except show a status message.
 - Parent Portal → Routine completion progress shows queued, delivered and completed routine occurrences.
-- Routine MP3 files must exist on the SD card in `/MP3/` using four-digit names, e.g. track 6 is `/MP3/0006.mp3`.
-- SOS remains a separate event and the ESP32 firmware in the companion update uses `/MP3/0032.mp3`.
+- MP3 files and SD-card track numbering are not required for the current streaming firmware. SOS remains a separate event and is not dependent on voice generation.
 
 The backend's SQLite database must be persistent on Render for reliable routine and completion history. Set `SARA_DB_PATH` to a file on the service's persistent disk.
 
@@ -86,13 +85,13 @@ Send JSON text frames to the already authenticated `/ws/voice/{device_id}` conne
 - `{"type":"mood_checkin","mood":"happy"}`
 - `{"type":"offline_command","command":"water"}`
 
-The backend responds with the existing `sara_action` shape (`action`, `track`, `text`) so the existing DFPlayer command handler can be reused. Mood check-ins receive a `mood_ack` message. Keep the physical SOS button path separate and higher priority.
+The backend responds with `sara_text` metadata and chunked PCM audio when TTS is configured. Mood check-ins receive a `mood_ack` message. Keep the physical SOS button path separate and higher priority.
 
 ### Important hardware / offline limitation
 
 The complete bundle includes the replacement ESP32 `.ino` firmware. It implements the companion message paths, OLED response/status display, routine completion handshake and local button shortcuts. The MAX4466 is an analog microphone, not an offline speech-recognition processor. True offline spoken keyword recognition requires a suitable on-device speech-recognition implementation/model or additional hardware. Existing local MP3 playback and physical buttons work offline.
 
-DFPlayer Mini plays files stored on its SD card; it cannot directly play arbitrary Gemini-generated speech. This build sends a response text and a local MP3 track command. The separate Gemini TTS test endpoint is for PC/browser testing, not direct ESP32 DFPlayer playback.
+The current build does not use DFPlayer. Gemini-generated speech is sent to the ESP32 as binary PCM chunks over the authenticated WebSocket. The classic ESP32 internal DAC is low fidelity; this is a compact prototype audio path.
 
 ### Child safety and privacy
 
@@ -101,7 +100,7 @@ Mood check-ins are voluntary and must not be treated as diagnosis or inferred au
 
 ## Firmware companion behavior
 
-Use the replacement `SARA_AI_V3_PHASE3_FINAL.ino` supplied separately and also included in the complete build bundle. It preserves the current GPIO assignments, routine completion handshake, GPS/sensor telemetry and dedicated SOS button/track 32. The OLED is restricted to Sara response/status text and battery status; sensor and GPS readings remain on the backend/parent dashboard.
+Use `SARA_AI_ESP32_LIVE_STREAMING.ino` for this build. It preserves the current GPIO assignments, routine completion handshake, GPS/sensor telemetry and dedicated SOS button without local MP3 playback. The OLED is restricted to Sara response/status text and battery status; sensor and GPS readings remain on the backend/parent dashboard.
 
 With the existing START push-to-talk flow, say an explicit request such as:
 - "Sara, I feel happy" (or sad, tired, worried, angry) to voluntarily save a mood check-in.
@@ -143,3 +142,26 @@ The OLED shows only SARA AI, the current response/status and a battery percentag
 - SOS uses `/MP3/0032.mp3` as a one-shot event.
 - Offline START tap shortcuts no longer replay the welcome track: 1 tap = water (track 5), 2 taps = study (track 6), 3 taps = encouragement (track 7), 4+ taps = retry (track 8). Holding START repeats the last non-SOS track.
 - Track 1 may still be listed by a backend response, but the firmware suppresses it after the startup welcome has played.
+
+## Chunked ESP32 voice transport (new)
+
+The authenticated `/ws/voice/{device_id}` socket now supports a chunked PCM turn protocol:
+
+1. ESP32 sends JSON `{"type":"audio_start","codec":"pcm_s16le","sample_rate":8000,"channels":1}`.
+2. ESP32 sends raw little-endian signed 16-bit mono PCM as WebSocket binary frames while sampling the MAX4466 microphone.
+3. ESP32 sends JSON `{"type":"audio_end"}` when the push-to-talk utterance ends.
+4. The backend wraps the PCM as WAV for the existing speech recognizer, routes the transcript through Sara, and sends `audio_start` metadata followed by binary PCM chunks and an `audio_end` marker. TTS output is mono signed 16-bit PCM at the rate reported in `audio_start` (the supplied ESP32 sketch is configured for 24 kHz playback).
+
+The supplied `SARA_AI_ESP32_LIVE_STREAMING.ino` sends microphone samples in 256-sample chunks during its 3-second push-to-talk capture and plays returned binary PCM frames through the classic ESP32 DAC on GPIO25. It has no DFPlayer or SD-card dependency. START remains push-to-talk; SOS and DONE remain separate physical controls.
+
+**Important capability boundary:** this release streams microphone and speaker *transport* in chunks, but speech recognition and response generation are still turn-based: the backend starts understanding after `audio_end`, and TTS is synthesized for the response before its audio chunks are sent. It is not yet full-duplex barge-in, continuous wake-word listening, or token-by-token live speech synthesis. The 3-second push-to-talk limit and 8 kHz recognizer are retained for this first compatible release. Do not describe it as fully Alexa-equivalent.
+
+### Audio setup
+
+Set `GEMINI_API_KEY` in Render environment variables. Keep `DEVICE_AUTH_TOKEN` secret and identical between Render and the firmware. Do not commit real Wi-Fi credentials, API keys, or device tokens. The MAX4466 output must be wired to GPIO34 and the analog amplifier input must be driven from GPIO25 through the existing amplifier/audio wiring plan. The amplifier requires a verified regulated supply; do not use a capacitor as a voltage regulator.
+
+## Parent device history and export
+
+Parent-account users can call `GET /api/v1/parent/devices/{device_id}/history` for one unified, ownership-checked timeline across device events, GPS location points, SOS alerts, routine run states, mood check-ins and learning activity. Optional `from_date`, `to_date`, `event`, and `limit` query parameters filter the records. The parent portal now displays this history and exports filtered records as CSV or JSON. Raw microphone recordings and child voice transcripts are not stored in this history by default.
+
+GPS points and event records only exist from the time the device/backend actually sent them; the update cannot reconstruct telemetry that was never uploaded. ESP32 Serial Monitor text also cannot be recovered unless firmware sends it to the backend.
