@@ -60,6 +60,32 @@ notification_task = None
 # Per-connection PCM buffers for the chunked voice transport.
 
 
+async def gemini_generate_content_with_retry(client, *, stage: str, **kwargs):
+    """Retry only transient Gemini service/rate-limit failures; never hide permanent errors."""
+    retryable_statuses = {429, 500, 502, 503, 504}
+    max_attempts = 3
+    for attempt in range(max_attempts):
+        try:
+            return await asyncio.to_thread(client.models.generate_content, **kwargs)
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            status = (getattr(exc, "status_code", None)
+                      or getattr(response, "status_code", None)
+                      or getattr(exc, "code", None))
+            try:
+                status = int(status)
+            except (TypeError, ValueError):
+                match = re.search(r"\\b(429|500|502|503|504)\\b", str(exc))
+                status = int(match.group(1)) if match else None
+            if status not in retryable_statuses or attempt == max_attempts - 1:
+                raise
+            delay = 0.75 * (2 ** attempt)
+            log.warning("Gemini %s transient failure: HTTP %s; retry %d/%d in %.2fs",
+                        stage, status, attempt + 1, max_attempts - 1, delay)
+            await asyncio.sleep(delay)
+
+
+
 @contextmanager
 def db():
     con = sqlite3.connect(DB_PATH, timeout=20)
@@ -505,8 +531,8 @@ Return only JSON: {{"reply":"short response","track":7}}
 Child's message: {message[:500]}"""
     try:
         client = genai.Client(api_key=GEMINI_API_KEY)
-        result = await asyncio.to_thread(
-            client.models.generate_content, model=GEMINI_MODEL, contents=prompt
+        result = await gemini_generate_content_with_retry(
+            client, stage="child_reply", model=GEMINI_MODEL, contents=prompt
         )
         reply, track = parse_ai_json(result.text, fallback_text, fallback_track)
         return reply, track, "gemini"
@@ -516,7 +542,7 @@ Child's message: {message[:500]}"""
 
 
 async def generate_sara_speech(text: str) -> bytes:
-    """Generate a WAV speech response with Gemini TTS. Does not change DFPlayer behavior."""
+    """Generate a WAV speech response with Gemini TTS."""
     if not GEMINI_API_KEY or genai is None or types is None:
         raise RuntimeError("Gemini is not configured")
 
@@ -531,11 +557,17 @@ async def generate_sara_speech(text: str) -> bytes:
         "Do not add or omit words. Text to speak: " + clean_text
     )
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    response = await asyncio.to_thread(
-        client.models.generate_content,
-        model=SARA_TTS_MODEL,
-        contents=tts_prompt,
+    # Gemini 3.8 TTS is currently served on v1beta; keep the ordinary
+    # understanding/chat client on its existing API version.
+    client = genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options={"api_version": "v1beta"},
+    )
+    started_at = asyncio.get_running_loop().time()
+    log.info("TTS generation started: model=%s voice=%s chars=%d api_version=v1beta",
+             SARA_TTS_MODEL, SARA_TTS_VOICE, len(clean_text))
+    response = await gemini_generate_content_with_retry(
+        client, stage="tts", model=SARA_TTS_MODEL, contents=tts_prompt,
         config=types.GenerateContentConfig(
             response_modalities=["AUDIO"],
             speech_config=types.SpeechConfig(
@@ -547,6 +579,8 @@ async def generate_sara_speech(text: str) -> bytes:
             ),
         ),
     )
+    log.info("TTS model response received: elapsed_ms=%.0f",
+             (asyncio.get_running_loop().time() - started_at) * 1000)
 
     audio_bytes = None
     for candidate in (getattr(response, "candidates", None) or []):
@@ -561,7 +595,11 @@ async def generate_sara_speech(text: str) -> bytes:
             break
 
     if not audio_bytes:
+        log.error("TTS response contained no inline audio: model=%s candidates=%d",
+                  SARA_TTS_MODEL, len(getattr(response, "candidates", None) or []))
         raise RuntimeError("Gemini TTS returned no audio data")
+    log.info("TTS audio payload extracted: bytes=%d format=%s",
+             len(audio_bytes), "wav" if audio_bytes[:4] == b"RIFF" else "raw_pcm")
 
     # Gemini 3.8 Flash TTS normally returns a complete WAV file. If the API
     # returns raw 24 kHz mono PCM instead, wrap it in a WAV header.
@@ -622,8 +660,8 @@ Return ONLY JSON in this exact shape:
 If speech is unclear, transcript should be "" and use track 8."""
         client = genai.Client(api_key=GEMINI_API_KEY)
         audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
-        result = await asyncio.to_thread(
-            client.models.generate_content,
+        result = await gemini_generate_content_with_retry(
+            client, stage="audio_understanding",
             model=GEMINI_MODEL,
             contents=[prompt, audio_part],
         )
@@ -1687,17 +1725,31 @@ async def send_pcm_stream(ws: WebSocket, device_id: str, reply: str, source: str
     """
     wav_bytes = await generate_sara_speech(reply)
     with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
-        if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
-            raise ValueError("TTS output must be mono 16-bit PCM")
+        channels = wav.getnchannels()
+        sample_width = wav.getsampwidth()
         sample_rate = wav.getframerate()
-        pcm = wav.readframes(wav.getnframes())
+        frame_count = wav.getnframes()
+        if channels != 1 or sample_width != 2:
+            raise ValueError(f"TTS output must be mono 16-bit PCM (channels={channels}, width={sample_width})")
+        pcm = wav.readframes(frame_count)
+    if not pcm:
+        raise ValueError("TTS WAV decoded to an empty PCM stream")
+    log.info("TTS WAV decoded: bytes=%d pcm_bytes=%d sample_rate=%d channels=%d frames=%d duration_ms=%.0f",
+             len(wav_bytes), len(pcm), sample_rate, channels, frame_count,
+             frame_count * 1000 / sample_rate)
     await ws.send_json({"type": "audio_start", "codec": "pcm_s16le", "sample_rate": sample_rate,
                         "channels": 1, "source": source, "text": reply[:240]})
     chunk_bytes = 4096
+    chunks_sent = 0
+    log.info("TTS WebSocket binary delivery started: pcm_bytes=%d chunk_bytes=%d",
+             len(pcm), chunk_bytes)
     for offset in range(0, len(pcm), chunk_bytes):
         await ws.send_bytes(pcm[offset:offset + chunk_bytes])
+        chunks_sent += 1
         await asyncio.sleep(0)
-    await ws.send_json({"type": "audio_end", "bytes": len(pcm)})
+    await ws.send_json({"type": "audio_end", "bytes": len(pcm), "chunks": chunks_sent})
+    log.info("TTS WebSocket binary delivery completed: chunks=%d pcm_bytes=%d",
+             chunks_sent, len(pcm))
     log_event(device_id, "voice_output", f"chunked_pcm bytes={len(pcm)} sample_rate={sample_rate}")
 
 
@@ -1753,8 +1805,11 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
         try:
             await send_pcm_stream(ws, device_id, reply, "voice")
         except Exception as exc:
-            log.warning("Chunked TTS failed: %s", type(exc).__name__)
-            await ws.send_json({"type": "voice_error", "message": "Speech playback is temporarily unavailable."})
+            error_detail = str(exc).replace(GEMINI_API_KEY, "[redacted]") if GEMINI_API_KEY else str(exc)
+            error_detail = " ".join(error_detail.split())[:240]
+            log.exception("Chunked TTS failed (%s): %s", type(exc).__name__, error_detail)
+            await ws.send_json({"type": "voice_error", "stage": "tts", "error": type(exc).__name__,
+                                "message": "Speech playback is temporarily unavailable."})
     else:
         await ws.send_json({"type": "voice_text_fallback", "text": reply[:240]})
 
