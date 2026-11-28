@@ -557,9 +557,14 @@ async def generate_sara_speech(text: str) -> bytes:
         "Do not add or omit words. Text to speak: " + clean_text
     )
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    # Gemini 3.8 TTS is currently served on v1beta; keep the ordinary
+    # understanding/chat client on its existing API version.
+    client = genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options={"api_version": "v1beta"},
+    )
     started_at = asyncio.get_running_loop().time()
-    log.info("TTS generation started: model=%s voice=%s chars=%d",
+    log.info("TTS generation started: model=%s voice=%s chars=%d api_version=v1beta",
              SARA_TTS_MODEL, SARA_TTS_VOICE, len(clean_text))
     response = await gemini_generate_content_with_retry(
         client, stage="tts", model=SARA_TTS_MODEL, contents=tts_prompt,
