@@ -1393,6 +1393,15 @@ def home():
         return f.read()
 
 
+@app.get("/voice", response_class=HTMLResponse)
+def voice_home():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "voice.html")
+    if not os.path.exists(path):
+        raise HTTPException(404, "SARA voice interface not found")
+    with open(path, encoding="utf-8") as f:
+        return HTMLResponse(f.read(), headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
+
+
 @app.get("/parent", response_class=HTMLResponse)
 def parent_home():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "parent.html")
