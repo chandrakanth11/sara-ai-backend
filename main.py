@@ -16,6 +16,7 @@ import httpx
 import psycopg
 from psycopg.rows import dict_row
 from datetime import datetime, timezone, timedelta
+from http.cookies import SimpleCookie
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
@@ -64,6 +65,7 @@ TRACKS = {
     "water": 5, "study": 6, "encouragement": 7, "retry": 8,
 }
 clients: dict[str, WebSocket] = {}
+parent_clients: dict[str, set[WebSocket]] = {}
 client_lock = asyncio.Lock()
 scheduler_task = None
 notification_task = None
@@ -343,6 +345,25 @@ async def flush_pending(device_id: str, ws: WebSocket):
             log.exception("Could not send pending command")
             break
 
+
+
+async def notify_parent(device_id: str, payload: dict[str, Any]):
+    """Relay conversation updates to currently connected, authenticated parents only."""
+    async with client_lock:
+        sockets = list(parent_clients.get(device_id, set()))
+    stale = []
+    for socket in sockets:
+        try:
+            await socket.send_json(payload)
+        except Exception:
+            stale.append(socket)
+    if stale:
+        async with client_lock:
+            active = parent_clients.get(device_id, set())
+            for socket in stale:
+                active.discard(socket)
+            if not active:
+                parent_clients.pop(device_id, None)
 
 
 def require_parent(x_parent_token: str | None):
@@ -2273,6 +2294,9 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
     log.info("Voice recognition result: mode=%s transcribed=%s pcm_bytes=%d",
              reply_mode, bool(transcript), len(pcm))
     log_event(device_id, "voice_input", f"transcribed={bool(transcript)}; mode={reply_mode}")
+    if transcript:
+        await notify_parent(device_id, {"type": "child_message", "transcript": transcript[:300],
+                                        "reply": reply[:240], "source": "device_voice"})
     await ws.send_json({"type": "voice_result", "transcript": transcript[:300], "text": reply[:240],
                         "mode": reply_mode, "track": track})
     if has_tts_provider():
@@ -2381,6 +2405,8 @@ async def device_ws(ws: WebSocket, device_id: str):
                     message = str(data.get("message", ""))[:300]
                     reply, track, mode = await make_ai_reply(message)
                     await send_voice_response(device_id, reply, track, "device_chat", mode=mode)
+                    await notify_parent(device_id, {"type": "child_message", "transcript": message[:300],
+                                                    "reply": reply[:240], "source": "device_chat"})
                     # Do not save raw child conversation text.
                     log_event(device_id, "device_chat", f"response_mode={mode}")
             elif msg_type == "companion_chat":
@@ -2391,6 +2417,8 @@ async def device_ws(ws: WebSocket, device_id: str):
                     message = str(data.get("message", ""))[:300]
                     reply, track, mode = await make_ai_reply(message)
                     await send_voice_response(device_id, reply, track, "companion_chat", mode=mode)
+                    await notify_parent(device_id, {"type": "child_message", "transcript": message[:300],
+                                                    "reply": reply[:240], "source": "companion_chat"})
                     # Privacy by default: do not persist the child's raw words or audio transcript.
                     log_event(device_id, "companion_chat", f"response_mode={mode}")
             elif msg_type == "offline_command":
@@ -2522,6 +2550,99 @@ async def device_ws(ws: WebSocket, device_id: str):
             if clients.get(device_id) is ws:
                 clients.pop(device_id, None)
         log_event(device_id, "device_offline", "WebSocket disconnected")
+
+
+def _parent_websocket_session(ws: WebSocket):
+    """Resolve the existing HttpOnly parent account cookie for a same-origin WebSocket."""
+    cookie_header = ""
+    for key, value in ws.scope.get("headers", []):
+        if key.lower() == b"cookie":
+            cookie_header = value.decode("latin-1")
+            break
+    jar = SimpleCookie()
+    try:
+        jar.load(cookie_header)
+    except Exception:
+        return None
+    morsel = jar.get(PARENT_COOKIE)
+    if not morsel or not morsel.value:
+        return None
+    with db() as con:
+        row = con.execute("SELECT * FROM guardian_sessions WHERE token_hash=?",
+                          (_hash_secret(morsel.value),)).fetchone()
+    if not row or row["role"] != "parent":
+        return None
+    try:
+        if datetime.fromisoformat(row["expires_at"]) <= _utcnow():
+            return None
+    except Exception:
+        return None
+    return row
+
+
+@app.websocket("/ws/parent/{device_id}")
+async def parent_voice_ws(ws: WebSocket, device_id: str):
+    """Secure live relay between a signed-in parent and their linked wearable."""
+    await ws.accept()
+    session = _parent_websocket_session(ws)
+    if not session:
+        await ws.close(code=1008, reason="Parent sign-in required")
+        return
+    with db() as con:
+        owns_device = con.execute(
+            "SELECT 1 FROM guardian_devices WHERE device_id=? AND parent_id=?",
+            (device_id, session["parent_id"]),
+        ).fetchone()
+    if not owns_device:
+        await ws.close(code=1008, reason="Wearable is not linked to this parent account")
+        return
+    async with client_lock:
+        parent_clients.setdefault(device_id, set()).add(ws)
+    try:
+        await ws.send_json({"type": "parent_connected", "device_id": device_id,
+                            "device_connected": device_id in clients})
+        while True:
+            raw = await ws.receive_text()
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                await ws.send_json({"type": "voice_error", "message": "Invalid message format."})
+                continue
+            if data.get("type") == "ping":
+                await ws.send_json({"type": "pong"})
+                continue
+            if data.get("type") != "parent_chat":
+                continue
+            message = " ".join(str(data.get("message", "")).split())[:300]
+            if not message:
+                continue
+            settings = companion_settings(device_id)
+            if not settings["conversation_enabled"]:
+                reply, track, mode = (
+                    "Your parent has paused chat time. We can try again later.",
+                    TRACKS["retry"], "parent_control"
+                )
+            else:
+                reply, track, mode = await make_ai_reply(message)
+            device_connected = await send_voice_response(
+                device_id, reply, track, "parent_voice_chat", mode=mode
+            )
+            await notify_parent(device_id, {
+                "type": "parent_message", "message": message, "reply": reply[:240],
+                "device_connected": device_connected, "queued": not device_connected,
+                "mode": mode,
+            })
+            log_event(device_id, "parent_voice_chat", "Parent message relayed to SARA")
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        log.exception("Parent voice WebSocket error for %s", device_id)
+    finally:
+        async with client_lock:
+            active = parent_clients.get(device_id, set())
+            active.discard(ws)
+            if not active:
+                parent_clients.pop(device_id, None)
 
 
 # Ensure the additive Guardian tables exist even when FastAPI uses a custom lifespan.
