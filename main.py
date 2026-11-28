@@ -8,6 +8,7 @@ import io
 import secrets
 import hashlib
 import re
+import struct
 import httpx
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
