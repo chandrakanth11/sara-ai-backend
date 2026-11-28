@@ -99,6 +99,22 @@ def has_tts_provider() -> bool:
     return bool(OPENAI_API_KEY or (GEMINI_API_KEY and genai is not None and types is not None))
 
 
+def log_openai_error(stage: str, response: httpx.Response) -> None:
+    """Log safe provider error metadata without exposing credentials or user payloads."""
+    try:
+        error_data = response.json().get("error", {})
+    except (ValueError, AttributeError):
+        error_data = {}
+    log.error(
+        "OpenAI %s failed: HTTP %d type=%s code=%s message=%s",
+        stage,
+        response.status_code,
+        str(error_data.get("type", "unknown"))[:80],
+        str(error_data.get("code", "unknown"))[:80],
+        str(error_data.get("message", "No provider message"))[:300],
+    )
+
+
 async def openai_post_json(path: str, payload: dict[str, Any], stage: str) -> dict[str, Any]:
     """Call the configured OpenAI-compatible JSON endpoint with bounded retries."""
     if not OPENAI_API_KEY:
@@ -113,7 +129,7 @@ async def openai_post_json(path: str, payload: dict[str, Any], stage: str) -> di
             await asyncio.sleep(1.0)
             continue
         if response.is_error:
-            log.error("OpenAI %s failed: HTTP %d", stage, response.status_code)
+            log_openai_error(stage, response)
         response.raise_for_status()
         return response.json()
     raise RuntimeError(f"OpenAI {stage} failed after retry")
@@ -132,7 +148,7 @@ async def openai_transcribe_audio(wav_bytes: bytes) -> str:
             headers=headers, data=data, files=files,
         )
     if response.is_error:
-        log.error("OpenAI transcription failed: HTTP %d", response.status_code)
+        log_openai_error("transcription", response)
     response.raise_for_status()
     transcript = str(response.json().get("text", "")).strip()[:300]
     if not transcript:
@@ -171,7 +187,7 @@ async def openai_speech_wav(text: str) -> bytes:
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
         response = await client.post("https://api.openai.com/v1/audio/speech", headers=headers, json=payload)
     if response.is_error:
-        log.error("OpenAI TTS failed: HTTP %d", response.status_code)
+        log_openai_error("TTS", response)
     response.raise_for_status()
     audio = response.content
     if not (audio[:4] == b"RIFF" and audio[8:12] == b"WAVE"):
