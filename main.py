@@ -35,6 +35,11 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 SARA_TTS_MODEL = os.getenv("SARA_TTS_MODEL", "gemini-3.8-flash-tts").strip()
 SARA_TTS_VOICE = os.getenv("SARA_TTS_VOICE", "Kore").strip()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip()
+OPENAI_STT_MODEL = os.getenv("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe").strip()
+OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts").strip()
+OPENAI_TTS_VOICE = os.getenv("OPENAI_TTS_VOICE", "coral").strip()
 # ESP32 VAD can send up to 9 seconds of 8 kHz, mono, signed 16-bit PCM.
 # 8,000 samples/sec * 2 bytes/sample * 9 sec = 144,000 bytes.
 # Keep a little headroom while enforcing the same cap at every receive/validation stage.
@@ -61,7 +66,7 @@ notification_task = None
 
 
 async def gemini_generate_content_with_retry(client, *, stage: str, **kwargs):
-    """Retry only transient Gemini service/rate-limit failures; never hide permanent errors."""
+    """Retry transient Gemini failures; fail over immediately on exhausted daily quota."""
     retryable_statuses = {429, 500, 502, 503, 504}
     max_attempts = 3
     for attempt in range(max_attempts):
@@ -75,9 +80,14 @@ async def gemini_generate_content_with_retry(client, *, stage: str, **kwargs):
             try:
                 status = int(status)
             except (TypeError, ValueError):
-                match = re.search(r"\\b(429|500|502|503|504)\\b", str(exc))
+                match = re.search(r"\b(429|500|502|503|504)\b", str(exc))
                 status = int(match.group(1)) if match else None
-            if status not in retryable_statuses or attempt == max_attempts - 1:
+            error_text = str(exc).lower()
+            daily_quota_exhausted = status == 429 and (
+                "per day limit exceeded" in error_text
+                or "daily limit exceeded" in error_text
+            )
+            if daily_quota_exhausted or status not in retryable_statuses or attempt == max_attempts - 1:
                 raise
             delay = 0.75 * (2 ** attempt)
             log.warning("Gemini %s transient failure: HTTP %s; retry %d/%d in %.2fs",
@@ -85,6 +95,90 @@ async def gemini_generate_content_with_retry(client, *, stage: str, **kwargs):
             await asyncio.sleep(delay)
 
 
+def has_tts_provider() -> bool:
+    return bool(OPENAI_API_KEY or (GEMINI_API_KEY and genai is not None and types is not None))
+
+
+async def openai_post_json(path: str, payload: dict[str, Any], stage: str) -> dict[str, Any]:
+    """Call the configured OpenAI-compatible JSON endpoint with bounded retries."""
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OpenAI fallback is not configured")
+    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
+    url = "https://api.openai.com/v1/" + path.lstrip("/")
+    for attempt in range(2):
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+            response = await client.post(url, headers=headers, json=payload)
+        if response.status_code in {429, 500, 502, 503, 504} and attempt == 0:
+            log.warning("OpenAI %s transient failure: HTTP %d; retrying once", stage, response.status_code)
+            await asyncio.sleep(1.0)
+            continue
+        if response.is_error:
+            log.error("OpenAI %s failed: HTTP %d", stage, response.status_code)
+        response.raise_for_status()
+        return response.json()
+    raise RuntimeError(f"OpenAI {stage} failed after retry")
+
+
+async def openai_transcribe_audio(wav_bytes: bytes) -> str:
+    """Transcribe a validated mono WAV using the secondary provider."""
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OpenAI transcription fallback is not configured")
+    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
+    data = {"model": OPENAI_STT_MODEL, "language": "en", "response_format": "json"}
+    files = {"file": ("sara-child-voice.wav", wav_bytes, "audio/wav")}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+        response = await client.post(
+            "https://api.openai.com/v1/audio/transcriptions",
+            headers=headers, data=data, files=files,
+        )
+    if response.is_error:
+        log.error("OpenAI transcription failed: HTTP %d", response.status_code)
+    response.raise_for_status()
+    transcript = str(response.json().get("text", "")).strip()[:300]
+    if not transcript:
+        raise RuntimeError("OpenAI transcription returned an empty transcript")
+    log.info("OpenAI transcription succeeded: chars=%d model=%s", len(transcript), OPENAI_STT_MODEL)
+    return transcript
+
+
+async def openai_chat_text(prompt: str, *, stage: str, max_tokens: int = 180) -> str:
+    payload = {
+        "model": OPENAI_CHAT_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.4,
+        "max_tokens": max_tokens,
+    }
+    result = await openai_post_json("chat/completions", payload, stage)
+    choices = result.get("choices") or []
+    content = ((choices[0].get("message") or {}).get("content") if choices else "")
+    text = " ".join(str(content or "").split())[:1000]
+    if not text:
+        raise RuntimeError("OpenAI returned an empty text response")
+    return text
+
+
+async def openai_speech_wav(text: str) -> bytes:
+    """Generate 24 kHz mono WAV speech from the secondary provider."""
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OpenAI TTS fallback is not configured")
+    payload = {
+        "model": OPENAI_TTS_MODEL,
+        "voice": OPENAI_TTS_VOICE,
+        "input": "Speak warmly and gently, with clear English and a moderate pace: " + text[:240],
+        "response_format": "wav",
+    }
+    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
+        response = await client.post("https://api.openai.com/v1/audio/speech", headers=headers, json=payload)
+    if response.is_error:
+        log.error("OpenAI TTS failed: HTTP %d", response.status_code)
+    response.raise_for_status()
+    audio = response.content
+    if not (audio[:4] == b"RIFF" and audio[8:12] == b"WAVE"):
+        raise RuntimeError("OpenAI TTS did not return a WAV file")
+    log.info("OpenAI TTS audio generated: bytes=%d model=%s voice=%s",
+             len(audio), OPENAI_TTS_MODEL, OPENAI_TTS_VOICE)
+    return audio
 
 @contextmanager
 def db():
@@ -217,7 +311,7 @@ async def flush_pending(device_id: str, ws: WebSocket):
             if payload.get("type") in ("sara_text", "sara_action") and payload.get("text"):
                 await ws.send_json({"type": "sara_text", "text": str(payload["text"])[:240],
                                     "source": payload.get("source", "queued")})
-                if GEMINI_API_KEY and genai is not None and types is not None:
+                if has_tts_provider():
                     await send_pcm_stream(ws, device_id, str(payload["text"])[:240], payload.get("source", "queued"))
             else:
                 await ws.send_text(row["payload"])
@@ -454,8 +548,6 @@ async def make_learning_reply(activity: str, level: str, question: str = ""):
         "story": "Once a little star helped a friend find the way home. What do you think happened next?",
         "quiz": "Here is a fun question: how many legs does a spider have?",
     }[activity]
-    if not GEMINI_API_KEY or genai is None:
-        return fallback, TRACKS["study"], "offline_fallback"
     prompt = f"""You are Sara, a gentle, encouraging learning companion for a child aged 5 to 8.
 Activity: {activity}. Difficulty: {level}.
 Use simple, age-appropriate English. Give one short prompt or explanation at a time.
@@ -465,14 +557,24 @@ Never ask for the child's name, address, school, phone number, passwords or othe
 If the child mentions danger, injury or fear, tell them to go to a trusted grown-up immediately.
 Keep your response under 35 words. Return only the response text.
 Child's request: {question[:240]}"""
-    try:
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        result = await asyncio.to_thread(client.models.generate_content, model=GEMINI_MODEL, contents=prompt)
-        reply = " ".join((result.text or "").split())[:240]
-        return (reply or fallback), TRACKS["study"], "gemini_learning"
-    except Exception as exc:
-        log.warning("Learning response failed: %s", type(exc).__name__)
-        return fallback, TRACKS["study"], "offline_fallback"
+    if GEMINI_API_KEY and genai is not None:
+        try:
+            client = genai.Client(api_key=GEMINI_API_KEY)
+            result = await gemini_generate_content_with_retry(
+                client, stage="learning_reply", model=GEMINI_MODEL, contents=prompt
+            )
+            reply = " ".join((result.text or "").split())[:240]
+            if reply:
+                return reply, TRACKS["study"], "gemini_learning"
+        except Exception as exc:
+            log.warning("Gemini learning failed; trying secondary provider (%s)", type(exc).__name__)
+    if OPENAI_API_KEY:
+        try:
+            reply = await openai_chat_text(prompt, stage="learning_reply", max_tokens=120)
+            return reply[:240], TRACKS["study"], "openai_learning_fallback"
+        except Exception as exc:
+            log.warning("OpenAI learning fallback failed: %s", type(exc).__name__)
+    return fallback, TRACKS["study"], "offline_fallback"
 
 def offline_command_reply(command: str):
     key = " ".join(str(command).lower().strip().replace("_", " ").split())
@@ -520,8 +622,6 @@ def parse_ai_json(raw: str, fallback_text: str, fallback_track: int):
 
 async def make_ai_reply(message: str):
     fallback_text, fallback_track = fallback_reply(message)
-    if not GEMINI_API_KEY or genai is None:
-        return fallback_text, fallback_track, "fallback"
     prompt = f"""You are Sara, a gentle, caring routine companion for children aged 5 to 8.
 Use simple, warm English and keep the response short.
 Never ask for private information. If the child may be in danger, tell them to contact a trusted adult immediately. You are not an emergency service.
@@ -529,115 +629,108 @@ Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
 5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
 Return only JSON: {{"reply":"short response","track":7}}
 Child's message: {message[:500]}"""
-    try:
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        result = await gemini_generate_content_with_retry(
-            client, stage="child_reply", model=GEMINI_MODEL, contents=prompt
-        )
-        reply, track = parse_ai_json(result.text, fallback_text, fallback_track)
-        return reply, track, "gemini"
-    except Exception as exc:
-        log.warning("Gemini text request failed: %s", type(exc).__name__)
-        return fallback_text, fallback_track, "fallback"
-
+    if GEMINI_API_KEY and genai is not None:
+        try:
+            client = genai.Client(api_key=GEMINI_API_KEY)
+            result = await gemini_generate_content_with_retry(
+                client, stage="child_reply", model=GEMINI_MODEL, contents=prompt
+            )
+            reply, track = parse_ai_json(result.text, fallback_text, fallback_track)
+            if reply:
+                return reply, track, "gemini"
+        except Exception as exc:
+            log.warning("Gemini text request failed; trying secondary provider (%s)", type(exc).__name__)
+    if OPENAI_API_KEY:
+        try:
+            raw = await openai_chat_text(prompt, stage="child_reply", max_tokens=140)
+            reply, track = parse_ai_json(raw, fallback_text, fallback_track)
+            return reply, track, "openai_fallback"
+        except Exception as exc:
+            log.warning("OpenAI child reply fallback failed: %s", type(exc).__name__)
+    return fallback_text, fallback_track, "offline_fallback"
 
 async def generate_sara_speech(text: str) -> bytes:
-    """Generate a WAV speech response with Gemini TTS."""
-    if not GEMINI_API_KEY or genai is None or types is None:
-        raise RuntimeError("Gemini is not configured")
-
+    """Generate speech with Gemini first and OpenAI TTS as automatic secondary provider."""
     clean_text = " ".join(str(text).split())[:240]
     if not clean_text:
         raise ValueError("Speech text is empty")
 
-    # Keep delivery guidance short and consistent; the child-facing words remain verbatim.
-    tts_prompt = (
-        "Speak the following words in a gentle, warm, reassuring and friendly voice. "
-        "Use clear English, a moderate pace, and natural pauses. "
-        "Do not add or omit words. Text to speak: " + clean_text
-    )
+    if GEMINI_API_KEY and genai is not None and types is not None:
+        try:
+            tts_prompt = (
+                "Speak the following words in a gentle, warm, reassuring and friendly voice. "
+                "Use clear English, a moderate pace, and natural pauses. "
+                "Do not add or omit words. Text to speak: " + clean_text
+            )
+            client = genai.Client(
+                api_key=GEMINI_API_KEY,
+                http_options={"api_version": "v1beta"},
+            )
+            started_at = asyncio.get_running_loop().time()
+            log.info("Primary TTS started: provider=gemini model=%s voice=%s chars=%d",
+                     SARA_TTS_MODEL, SARA_TTS_VOICE, len(clean_text))
+            response = await gemini_generate_content_with_retry(
+                client, stage="tts", model=SARA_TTS_MODEL, contents=tts_prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                voice_name=SARA_TTS_VOICE
+                            )
+                        )
+                    ),
+                ),
+            )
+            audio_bytes = None
+            for candidate in (getattr(response, "candidates", None) or []):
+                content = getattr(candidate, "content", None)
+                for part in (getattr(content, "parts", None) or []):
+                    inline_data = getattr(part, "inline_data", None)
+                    data = getattr(inline_data, "data", None) if inline_data else None
+                    if data:
+                        audio_bytes = data.encode("latin1") if isinstance(data, str) else bytes(data)
+                        break
+                if audio_bytes:
+                    break
+            if not audio_bytes:
+                raise RuntimeError("Gemini TTS returned no audio data")
+            if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+                log.info("Primary TTS succeeded: provider=gemini elapsed_ms=%.0f bytes=%d",
+                         (asyncio.get_running_loop().time() - started_at) * 1000, len(audio_bytes))
+                return audio_bytes
+            wav_buffer = io.BytesIO()
+            with wave.open(wav_buffer, "wb") as wav_file:
+                wav_file.setnchannels(1)
+                wav_file.setsampwidth(2)
+                wav_file.setframerate(24000)
+                wav_file.writeframes(audio_bytes)
+            log.info("Primary TTS succeeded: provider=gemini raw_pcm_bytes=%d", len(audio_bytes))
+            return wav_buffer.getvalue()
+        except Exception as exc:
+            log.warning("Primary TTS failed; activating secondary provider (%s)", type(exc).__name__)
 
-    # Gemini 3.8 TTS is currently served on v1beta; keep the ordinary
-    # understanding/chat client on its existing API version.
-    client = genai.Client(
-        api_key=GEMINI_API_KEY,
-        http_options={"api_version": "v1beta"},
-    )
-    started_at = asyncio.get_running_loop().time()
-    log.info("TTS generation started: model=%s voice=%s chars=%d api_version=v1beta",
-             SARA_TTS_MODEL, SARA_TTS_VOICE, len(clean_text))
-    response = await gemini_generate_content_with_retry(
-        client, stage="tts", model=SARA_TTS_MODEL, contents=tts_prompt,
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=SARA_TTS_VOICE
-                    )
-                )
-            ),
-        ),
-    )
-    log.info("TTS model response received: elapsed_ms=%.0f",
-             (asyncio.get_running_loop().time() - started_at) * 1000)
-
-    audio_bytes = None
-    for candidate in (getattr(response, "candidates", None) or []):
-        content = getattr(candidate, "content", None)
-        for part in (getattr(content, "parts", None) or []):
-            inline_data = getattr(part, "inline_data", None)
-            data = getattr(inline_data, "data", None) if inline_data else None
-            if data:
-                audio_bytes = data.encode("latin1") if isinstance(data, str) else bytes(data)
-                break
-        if audio_bytes:
-            break
-
-    if not audio_bytes:
-        log.error("TTS response contained no inline audio: model=%s candidates=%d",
-                  SARA_TTS_MODEL, len(getattr(response, "candidates", None) or []))
-        raise RuntimeError("Gemini TTS returned no audio data")
-    log.info("TTS audio payload extracted: bytes=%d format=%s",
-             len(audio_bytes), "wav" if audio_bytes[:4] == b"RIFF" else "raw_pcm")
-
-    # Gemini 3.8 Flash TTS normally returns a complete WAV file. If the API
-    # returns raw 24 kHz mono PCM instead, wrap it in a WAV header.
-    if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
-        return audio_bytes
-
-    wav_buffer = io.BytesIO()
-    with wave.open(wav_buffer, "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(24000)
-        wav_file.writeframes(audio_bytes)
-    return wav_buffer.getvalue()
-
+    if OPENAI_API_KEY:
+        try:
+            return await openai_speech_wav(clean_text)
+        except Exception as exc:
+            log.exception("Secondary TTS provider failed (%s)", type(exc).__name__)
+            raise RuntimeError("Both configured speech providers failed") from exc
+    raise RuntimeError("No speech provider is configured or available")
 
 async def understand_audio(wav_bytes: bytes):
-    """Transcribe one WAV recording using Gemini audio input."""
+    """Understand one validated child utterance with Gemini primary and OpenAI STT fallback."""
     fallback_text = "I couldn't hear that clearly. Please try saying it again."
-    if not GEMINI_API_KEY:
-        log.error("Voice recognition unavailable: GEMINI_API_KEY is not configured")
-        return "", fallback_text, TRACKS["retry"], "missing_api_key"
-    if genai is None or types is None:
-        log.error("Voice recognition unavailable: google-genai dependency is not installed")
-        return "", fallback_text, TRACKS["retry"], "missing_dependency"
+    if len(wav_bytes) < 1000 or len(wav_bytes) > MAX_VOICE_WAV_BYTES:
+        log.warning("Voice WAV rejected: bytes=%d allowed=1000..%d",
+                    len(wav_bytes), MAX_VOICE_WAV_BYTES)
+        return "", fallback_text, TRACKS["retry"], "invalid_audio"
     try:
-        # Reject malformed or oversized uploads before sending them to the model.
-        if len(wav_bytes) < 1000 or len(wav_bytes) > MAX_VOICE_WAV_BYTES:
-            log.warning("Voice WAV rejected: bytes=%d allowed=1000..%d",
-                        len(wav_bytes), MAX_VOICE_WAV_BYTES)
-            return "", fallback_text, TRACKS["retry"], "invalid_audio"
         with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
-            channels = wav.getnchannels()
-            sample_width = wav.getsampwidth()
-            sample_rate = wav.getframerate()
-            frame_count = wav.getnframes()
+            channels, sample_width = wav.getnchannels(), wav.getsampwidth()
+            sample_rate, frame_count = wav.getframerate(), wav.getnframes()
             if channels != 1 or sample_width != 2:
-                log.warning("Voice WAV format rejected: channels=%d sample_width=%d",
-                            channels, sample_width)
+                log.warning("Voice WAV format rejected: channels=%d sample_width=%d", channels, sample_width)
                 return "", fallback_text, TRACKS["retry"], "invalid_wav"
             if sample_rate != 8000:
                 log.warning("Voice WAV sample rate rejected: %d", sample_rate)
@@ -646,10 +739,13 @@ async def understand_audio(wav_bytes: bytes):
                 log.warning("Voice WAV too short: frames=%d duration_ms=%.1f",
                             frame_count, frame_count * 1000 / sample_rate)
                 return "", fallback_text, TRACKS["retry"], "audio_too_short"
-            log.info("Gemini voice request: wav_bytes=%d duration_ms=%.0f sample_rate=%d",
+            log.info("Voice understanding request: wav_bytes=%d duration_ms=%.0f sample_rate=%d",
                      len(wav_bytes), frame_count * 1000 / sample_rate, sample_rate)
+    except (wave.Error, EOFError) as exc:
+        log.warning("Voice WAV could not be decoded: %s", type(exc).__name__)
+        return "", fallback_text, TRACKS["retry"], "invalid_wav"
 
-        prompt = """Listen to this short recording from a child.
+    prompt = """Listen to this short recording from a child.
 First identify the spoken words, then respond as Sara, a gentle routine companion for children aged 5 to 8.
 Use simple, warm English. Keep the reply under 20 words.
 Never ask for private information. If the child sounds unsafe or asks for help, advise them to find a trusted adult immediately.
@@ -658,31 +754,35 @@ Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
 Return ONLY JSON in this exact shape:
 {"transcript":"what the child said","reply":"Sara's short answer","track":7}
 If speech is unclear, transcript should be "" and use track 8."""
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
-        result = await gemini_generate_content_with_retry(
-            client, stage="audio_understanding",
-            model=GEMINI_MODEL,
-            contents=[prompt, audio_part],
-        )
-        raw = (result.text or "").strip()
-        if raw.startswith("```"):
-            raw = raw.replace("```json", "").replace("```", "").strip()
-        data = json.loads(raw)
-        transcript = str(data.get("transcript", ""))[:300]
-        reply = str(data.get("reply", fallback_text))[:240]
-        track = int(data.get("track", TRACKS["retry"]))
-        if track not in set(range(1, 9)) | {32}:
-            track = TRACKS["retry"]
-        return transcript, reply or fallback_text, track, "gemini_audio"
-    except Exception as exc:
-        # Include a short diagnostic message but never expose the configured API key.
-        error_detail = str(exc).replace(GEMINI_API_KEY, "[redacted]") if GEMINI_API_KEY else str(exc)
-        error_detail = " ".join(error_detail.split())[:300]
-        log.exception("Gemini audio request failed (%s): %s", type(exc).__name__, error_detail)
-        return "", fallback_text, TRACKS["retry"], "audio_error"
-
-
+    if GEMINI_API_KEY and genai is not None and types is not None:
+        try:
+            client = genai.Client(api_key=GEMINI_API_KEY)
+            audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
+            result = await gemini_generate_content_with_retry(
+                client, stage="audio_understanding", model=GEMINI_MODEL,
+                contents=[prompt, audio_part],
+            )
+            raw = (result.text or "").strip()
+            if raw.startswith("```"):
+                raw = raw.replace("```json", "").replace("```", "").strip()
+            data = json.loads(raw)
+            transcript = str(data.get("transcript", ""))[:300]
+            reply = str(data.get("reply", fallback_text))[:240]
+            track = int(data.get("track", TRACKS["retry"]))
+            if track not in set(range(1, 9)) | {32}:
+                track = TRACKS["retry"]
+            if transcript:
+                return transcript, reply or fallback_text, track, "gemini_audio"
+            log.warning("Gemini audio understanding returned no transcript; trying secondary STT")
+        except Exception as exc:
+            log.warning("Gemini audio understanding failed; trying secondary STT (%s)", type(exc).__name__)
+    if OPENAI_API_KEY:
+        try:
+            transcript = await openai_transcribe_audio(wav_bytes)
+            return transcript, fallback_text, TRACKS["retry"], "openai_transcription_fallback"
+        except Exception as exc:
+            log.warning("OpenAI transcription fallback failed: %s", type(exc).__name__)
+    return "", fallback_text, TRACKS["retry"], "all_voice_providers_failed"
 
 async def handle_child_transcript(device_id: str, transcript: str):
     """Route an intentional child utterance to chat, learning, or a voluntary mood check-in."""
@@ -752,7 +852,7 @@ async def _deliver_sara_text(device_id: str, reply: str, source: str, **extra):
         return False
     await ws.send_json(payload)
     log_event(device_id, "voice_output_text", f"source={source}")
-    if GEMINI_API_KEY and genai is not None and types is not None:
+    if has_tts_provider():
         try:
             await send_pcm_stream(ws, device_id, reply, source)
         except Exception as exc:
@@ -942,11 +1042,11 @@ def config():
     return {
         "device_id": DEVICE_ID,
         "websocket_path": f"/ws/voice/{DEVICE_ID}",
-        "ai_enabled": bool(GEMINI_API_KEY),
-        "ai_provider": "Google Gemini",
+        "ai_enabled": bool((GEMINI_API_KEY and genai is not None) or OPENAI_API_KEY),
+        "ai_provider": "Google Gemini primary with OpenAI fallback",
         "audio_input": "8kHz mono PCM WAV over authenticated WebSocket",
-        "audio_output": "DFPlayer prerecorded MP3; Gemini TTS test endpoint available for Phase 2",
-        "tts_enabled": bool(GEMINI_API_KEY and genai is not None and types is not None),
+        "audio_output": "Generated speech over WebSocket (Gemini primary, OpenAI fallback)",
+        "tts_enabled": has_tts_provider(),
         "tts_model": SARA_TTS_MODEL,
         "tts_voice": SARA_TTS_VOICE,
         "timezone": str(TIMEZONE),
@@ -1801,7 +1901,7 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
     log_event(device_id, "voice_input", f"transcribed={bool(transcript)}; mode={reply_mode}")
     await ws.send_json({"type": "voice_result", "transcript": transcript[:300], "text": reply[:240],
                         "mode": reply_mode, "track": track})
-    if GEMINI_API_KEY and genai is not None and types is not None:
+    if has_tts_provider():
         try:
             await send_pcm_stream(ws, device_id, reply, "voice")
         except Exception as exc:

@@ -2,6 +2,50 @@
 
 Single-service FastAPI deployment. The same Render service serves the admin dashboard, parent portal, ESP32 API, Gemini chat and TTS test endpoint.
 
+## Automatic AI provider failover (Gemini primary + OpenAI secondary)
+
+The backend keeps SARA's device protocol, parent controls, routine logic and child-facing policy in this repository. Model providers are interchangeable engines behind that application layer.
+
+For voice turns and text chat:
+1. Gemini is attempted first when `GEMINI_API_KEY` is configured.
+2. If Gemini fails (including an exhausted daily quota), the backend switches to OpenAI when `OPENAI_API_KEY` is configured.
+3. If both providers fail, SARA returns a short deterministic offline-safe response where possible.
+4. Speech output uses Gemini TTS first and OpenAI TTS as the secondary provider. The ESP32 protocol and GPIO wiring do not change.
+
+### Render environment variables
+
+Keep all keys in Render → Environment. Never commit real keys to GitHub or put them in firmware.
+
+| Variable | Suggested value | Required |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Your Google AI Studio API key | Optional if OpenAI is configured |
+| `GEMINI_MODEL` | `gemini-3.8-flash` (or a model enabled for your Google project) | When using Gemini |
+| `SARA_TTS_MODEL` | `gemini-3.8-flash-tts` | When using Gemini TTS |
+| `SARA_TTS_VOICE` | `Kore` | No |
+| `OPENAI_API_KEY` | Your OpenAI API key with API billing enabled | Optional if Gemini is configured |
+| `OPENAI_CHAT_MODEL` | `gpt-4o-mini` | When using OpenAI fallback |
+| `OPENAI_STT_MODEL` | `gpt-4o-mini-transcribe` | When using OpenAI voice fallback |
+| `OPENAI_TTS_MODEL` | `gpt-4o-mini-tts` | When using OpenAI speech fallback |
+| `OPENAI_TTS_VOICE` | `coral` | No |
+
+At least one provider must be configured for hosted AI. Configure **both** to enable automatic failover. OpenAI API usage is separately billed; a ChatGPT subscription does not include API credits. Provider fallback is not offline inference and still requires internet connectivity.
+
+### Failover privacy and child-safety notes
+
+- When Gemini fails and OpenAI is enabled, the child's current audio recording is sent to OpenAI's transcription endpoint; the resulting transcript may then be sent to OpenAI chat. Text and generated speech requests also go to the selected provider.
+- Obtain the required parent/guardian consent and review each provider's current data-use, retention and regional-processing terms before enabling this for children.
+- Do not put child names, addresses, school details, phone numbers or other identifying details in prompts. The current voice pipeline does not persist raw microphone recordings or transcripts in its event history.
+- The physical SOS event path remains separate from model availability. Do not rely on an AI model or this prototype as the only emergency or child-supervision system.
+- Logs record provider names, stage and error class/status; API keys are not logged.
+
+### Failover verification
+
+After Render deploys, make a short test voice turn and inspect logs:
+- `Voice understanding request` followed by either Gemini success or `Gemini audio understanding failed; trying secondary STT`.
+- `OpenAI transcription succeeded` confirms secondary speech recognition.
+- `Primary TTS succeeded: provider=gemini` or `OpenAI TTS audio generated` confirms which speech engine generated the WAV.
+- `TTS WebSocket binary delivery completed` confirms backend transmission, not that the ESP32 amplifier physically played the sound.
+
 ## Routes
 
 - `/` — SARA Guardian admin dashboard
