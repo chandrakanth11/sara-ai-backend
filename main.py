@@ -870,7 +870,7 @@ def parent_home():
     if not os.path.exists(path):
         raise HTTPException(404, "Parent portal page not found")
     with open(path, encoding="utf-8") as f:
-        return HTMLResponse(f.read())
+        return HTMLResponse(f.read(), headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
 
 
 @app.get("/api/v1/config")
