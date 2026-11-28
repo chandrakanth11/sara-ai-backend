@@ -68,7 +68,8 @@ static const int I2C_SCL = 22;
 static const int GPS_RX_PIN = 16;
 static const int GPS_TX_PIN = 17;
 static const int MIC_PIN = 34;
-static const int AUDIO_DAC_PIN = 25; // DAC1 on classic ESP32
+static const int AUDIO_DAC_LEFT_PIN = 26;  // DAC2 on classic ESP32 -> HW-104 L input
+static const int AUDIO_DAC_RIGHT_PIN = 25; // DAC1 on classic ESP32 -> HW-104 R input
 static const int START_PIN = 27;
 static const int SOS_PIN = 33;
 static const int DONE_PIN = 32;
@@ -319,7 +320,8 @@ void playIncomingPCM(uint8_t* data, size_t length) {
   for (size_t i = 0; i + 1 < length; i += 2) {
     int16_t sample = (int16_t)((uint16_t)data[i] | ((uint16_t)data[i + 1] << 8));
     uint8_t dacValue = (uint8_t)(((int32_t)sample >> 8) + 128);
-    dacWrite(AUDIO_DAC_PIN, dacValue);
+    dacWrite(AUDIO_DAC_LEFT_PIN, dacValue);
+    dacWrite(AUDIO_DAC_RIGHT_PIN, dacValue);
 
     // Pace each PCM sample at 24 kHz. WebSocket callback is held during playback.
     uint32_t target = start + (uint32_t)((i / 2) * TTS_SAMPLE_PERIOD_US);
@@ -328,7 +330,8 @@ void playIncomingPCM(uint8_t* data, size_t length) {
     }
   }
 
-  dacWrite(AUDIO_DAC_PIN, 128); // quiet midpoint
+  dacWrite(AUDIO_DAC_LEFT_PIN, 128);  // quiet midpoint
+  dacWrite(AUDIO_DAC_RIGHT_PIN, 128);
   playingAudio = false;
 }
 
@@ -722,7 +725,8 @@ void setup() {
 
   analogReadResolution(12);
   analogSetPinAttenuation(MIC_PIN, ADC_11db);
-  dacWrite(AUDIO_DAC_PIN, 128);
+  dacWrite(AUDIO_DAC_LEFT_PIN, 128);
+  dacWrite(AUDIO_DAC_RIGHT_PIN, 128);
 
   Wire.begin(I2C_SDA, I2C_SCL);
   oledOK = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
@@ -744,7 +748,7 @@ void setup() {
   Serial.printf("GPS UART1 ready: RX=%d TX=%d at 9600 baud\n",
                 GPS_RX_PIN, GPS_TX_PIN);
 
-  Serial.println("Audio output: GPIO25 internal DAC1 -> amplifier analog L input");
+  Serial.println("Audio output: GPIO26 DAC2 -> HW-104 L; GPIO25 DAC1 -> HW-104 R");
   Serial.println("No DFPlayer / no SD card / no offline MP3 playback");
   Serial.println("Buttons: START=GPIO27, SOS=GPIO33, DONE=GPIO32 (active LOW to GND)");
   showStatus("Sara AI ready", "Connecting Wi-Fi");
