@@ -7,9 +7,14 @@ import wave
 import io
 import secrets
 import hashlib
+import hmac
+import base64
+import uuid
 import re
 import struct
 import httpx
+import psycopg
+from psycopg.rows import dict_row
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager, contextmanager
@@ -991,6 +996,7 @@ async def lifespan(app: FastAPI):
     global scheduler_task, notification_task
     init_db()
     ensure_guardian_tables()
+    ensure_sara_developer_db()
     scheduler_task = asyncio.create_task(scheduler_loop())
     notification_task = asyncio.create_task(notification_retry_loop())
     yield
@@ -1003,7 +1009,7 @@ async def lifespan(app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Sara AI", version="4.3.0", lifespan=lifespan)
+app = FastAPI(title="Sara AI", version="4.4.0", lifespan=lifespan)
 
 
 class ChatRequest(BaseModel):
@@ -1029,6 +1035,349 @@ class RoutineRequest(BaseModel):
     days: list[int] = Field(default_factory=lambda: list(range(7)))
     enabled: bool = True
 
+
+
+# ========================= SARA DEVELOPER API =========================
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+SARA_KEY_PEPPER = os.getenv("SARA_KEY_PEPPER", "").strip()
+SARA_JWT_SECRET = os.getenv("SARA_JWT_SECRET", "").strip()
+SARA_API_KEY_PREFIX = os.getenv("SARA_API_KEY_PREFIX", "sk_sara_").strip() or "sk_sara_"
+SARA_JWT_TTL_SECONDS = 24 * 60 * 60
+SARA_API_RATE_PER_MINUTE = 60
+
+
+@contextmanager
+def sara_pg():
+    if not DATABASE_URL:
+        raise HTTPException(503, "SARA developer database is not configured. Set DATABASE_URL in Render.")
+    database_url = DATABASE_URL
+    if database_url.startswith("postgres://"):
+        database_url = "postgresql://" + database_url[len("postgres://"):]
+    with psycopg.connect(database_url, row_factory=dict_row) as con:
+        yield con
+
+
+def ensure_sara_developer_db():
+    if not DATABASE_URL:
+        log.warning("SARA Developer API database is not configured; developer endpoints will return 503")
+        return
+    with sara_pg() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS sara_developers (
+                id BIGSERIAL PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS sara_api_keys (
+                id BIGSERIAL PRIMARY KEY,
+                developer_id BIGINT NOT NULL REFERENCES sara_developers(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                key_prefix TEXT NOT NULL,
+                key_hash TEXT NOT NULL UNIQUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_used_at TIMESTAMPTZ,
+                revoked_at TIMESTAMPTZ
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS sara_api_usage (
+                id BIGSERIAL PRIMARY KEY,
+                developer_id BIGINT NOT NULL REFERENCES sara_developers(id) ON DELETE CASCADE,
+                api_key_id BIGINT NOT NULL REFERENCES sara_api_keys(id) ON DELETE CASCADE,
+                endpoint TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                input_chars INTEGER NOT NULL DEFAULT 0,
+                output_chars INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_sara_keys_developer ON sara_api_keys(developer_id, created_at DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_sara_usage_developer_date ON sara_api_usage(developer_id, created_at DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_sara_usage_key_date ON sara_api_usage(api_key_id, created_at DESC)")
+
+
+def _sara_b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _sara_password_hash(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 310000)
+    return "pbkdf2_sha256$310000$" + _sara_b64(salt) + "$" + _sara_b64(digest)
+
+
+def _sara_password_verify(password: str, stored: str) -> bool:
+    try:
+        algorithm, rounds, salt_text, digest_text = stored.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_text + "=" * (-len(salt_text) % 4))
+        expected = base64.urlsafe_b64decode(digest_text + "=" * (-len(digest_text) % 4))
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(rounds))
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def _sara_issue_session(developer_id: int, email: str) -> str:
+    if not SARA_JWT_SECRET:
+        raise HTTPException(503, "SARA_JWT_SECRET is not configured on the server")
+    now = int(datetime.now(timezone.utc).timestamp())
+    header = _sara_b64(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload = _sara_b64(json.dumps({
+        "sub": str(developer_id), "email": email, "iat": now,
+        "exp": now + SARA_JWT_TTL_SECONDS, "iss": "sara-ai"
+    }, separators=(",", ":")).encode())
+    signing_input = header + "." + payload
+    signature = _sara_b64(hmac.new(SARA_JWT_SECRET.encode(), signing_input.encode(), hashlib.sha256).digest())
+    return signing_input + "." + signature
+
+
+def _sara_read_session(token: str) -> dict:
+    if not SARA_JWT_SECRET:
+        raise HTTPException(503, "SARA_JWT_SECRET is not configured on the server")
+    try:
+        header, payload, signature = token.split(".")
+        signing_input = header + "." + payload
+        expected = _sara_b64(hmac.new(SARA_JWT_SECRET.encode(), signing_input.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError("bad signature")
+        decoded = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        claims = json.loads(decoded)
+        if claims.get("iss") != "sara-ai" or int(claims.get("exp", 0)) <= int(datetime.now(timezone.utc).timestamp()):
+            raise ValueError("expired")
+        return claims
+    except Exception:
+        raise HTTPException(401, "Developer session is invalid or expired")
+
+
+def require_sara_developer(request: Request) -> dict:
+    authorization = request.headers.get("authorization", "")
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(401, "Developer login required")
+    claims = _sara_read_session(token)
+    try:
+        developer_id = int(claims["sub"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(401, "Developer session is invalid")
+    with sara_pg() as con:
+        developer = con.execute(
+            "SELECT id,email,display_name,created_at FROM sara_developers WHERE id=%s",
+            (developer_id,)
+        ).fetchone()
+    if not developer:
+        raise HTTPException(401, "Developer account no longer exists")
+    return dict(developer)
+
+
+def _sara_key_hash(raw_key: str) -> str:
+    if not SARA_KEY_PEPPER:
+        raise HTTPException(503, "SARA_KEY_PEPPER is not configured on the server")
+    return hmac.new(SARA_KEY_PEPPER.encode(), raw_key.encode(), hashlib.sha256).hexdigest()
+
+
+def require_sara_api_key(request: Request) -> dict:
+    authorization = request.headers.get("authorization", "")
+    scheme, _, bearer = authorization.partition(" ")
+    raw_key = request.headers.get("x-sara-api-key", "").strip()
+    if not raw_key and scheme.lower() == "bearer":
+        raw_key = bearer.strip()
+    if not raw_key:
+        raise HTTPException(401, "Provide your SARA API key using Authorization: Bearer or X-Sara-API-Key")
+    key_hash = _sara_key_hash(raw_key)
+    with sara_pg() as con:
+        row = con.execute("""
+            SELECT k.id AS key_id, k.developer_id, k.label, d.email
+            FROM sara_api_keys k JOIN sara_developers d ON d.id=k.developer_id
+            WHERE k.key_hash=%s AND k.revoked_at IS NULL
+        """, (key_hash,)).fetchone()
+        if row:
+            con.execute("UPDATE sara_api_keys SET last_used_at=NOW() WHERE id=%s", (row["key_id"],))
+    if not row:
+        raise HTTPException(401, "SARA API key is invalid or has been revoked")
+    return dict(row)
+
+
+class SaraDeveloperRegister(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    display_name: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=12, max_length=128)
+
+
+class SaraDeveloperLogin(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class SaraKeyCreate(BaseModel):
+    label: str = Field(default="Default key", min_length=1, max_length=60)
+
+
+class SaraPublicChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=500)
+
+
+@app.post("/api/v1/developers/register")
+def sara_developer_register(body: SaraDeveloperRegister):
+    email = body.email.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(422, "Enter a valid email address")
+    if not SARA_JWT_SECRET:
+        raise HTTPException(503, "Developer registration is not configured yet")
+    display_name = body.display_name.strip()
+    if not display_name:
+        raise HTTPException(422, "Display name cannot be empty")
+    try:
+        with sara_pg() as con:
+            developer = con.execute("""
+                INSERT INTO sara_developers(email,display_name,password_hash)
+                VALUES(%s,%s,%s)
+                RETURNING id,email,display_name,created_at
+            """, (email, display_name, _sara_password_hash(body.password))).fetchone()
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(409, "An account with this email already exists")
+    return {
+        "developer": dict(developer),
+        "access_token": _sara_issue_session(int(developer["id"]), email),
+        "token_type": "bearer",
+        "expires_in": SARA_JWT_TTL_SECONDS
+    }
+
+
+@app.post("/api/v1/developers/login")
+def sara_developer_login(body: SaraDeveloperLogin):
+    email = body.email.strip().lower()
+    with sara_pg() as con:
+        developer = con.execute(
+            "SELECT id,email,display_name,password_hash,created_at FROM sara_developers WHERE email=%s",
+            (email,)
+        ).fetchone()
+    if not developer or not _sara_password_verify(body.password, developer["password_hash"]):
+        raise HTTPException(401, "Email or password is incorrect")
+    return {
+        "developer": {
+            "id": developer["id"], "email": developer["email"],
+            "display_name": developer["display_name"], "created_at": developer["created_at"]
+        },
+        "access_token": _sara_issue_session(int(developer["id"]), email),
+        "token_type": "bearer",
+        "expires_in": SARA_JWT_TTL_SECONDS
+    }
+
+
+@app.post("/api/v1/keys")
+def sara_create_api_key(body: SaraKeyCreate, request: Request):
+    developer = require_sara_developer(request)
+    if not SARA_KEY_PEPPER:
+        raise HTTPException(503, "SARA_KEY_PEPPER is not configured on the server")
+    raw_key = SARA_API_KEY_PREFIX + secrets.token_urlsafe(32)
+    prefix = raw_key[:min(len(raw_key), 18)]
+    with sara_pg() as con:
+        active = con.execute(
+            "SELECT COUNT(*) AS total FROM sara_api_keys WHERE developer_id=%s AND revoked_at IS NULL",
+            (developer["id"],)
+        ).fetchone()["total"]
+        if int(active) >= 10:
+            raise HTTPException(429, "A developer account can have at most 10 active API keys")
+        key = con.execute("""
+            INSERT INTO sara_api_keys(developer_id,label,key_prefix,key_hash)
+            VALUES(%s,%s,%s,%s) RETURNING id,created_at
+        """, (developer["id"], body.label.strip() or "Default key", prefix, _sara_key_hash(raw_key))).fetchone()
+    return {
+        "id": key["id"], "name": body.label.strip() or "Default key",
+        "api_key": raw_key, "key_prefix": prefix,
+        "created_at": key["created_at"],
+        "warning": "Copy this key now. It will not be shown again."
+    }
+
+
+@app.get("/api/v1/keys")
+def sara_list_api_keys(request: Request):
+    developer = require_sara_developer(request)
+    with sara_pg() as con:
+        rows = con.execute("""
+            SELECT id,label,key_prefix,created_at,last_used_at,revoked_at
+            FROM sara_api_keys WHERE developer_id=%s ORDER BY created_at DESC
+        """, (developer["id"],)).fetchall()
+    return {"keys": [dict(row) for row in rows]}
+
+
+@app.post("/api/v1/keys/{key_id}/revoke")
+def sara_revoke_api_key(key_id: int, request: Request):
+    developer = require_sara_developer(request)
+    with sara_pg() as con:
+        result = con.execute("""
+            UPDATE sara_api_keys SET revoked_at=NOW()
+            WHERE id=%s AND developer_id=%s AND revoked_at IS NULL
+        """, (key_id, developer["id"]))
+        if result.rowcount != 1:
+            raise HTTPException(404, "Active API key not found")
+    return {"revoked": True, "key_id": key_id}
+
+
+@app.get("/api/v1/usage")
+def sara_developer_usage(request: Request):
+    developer = require_sara_developer(request)
+    with sara_pg() as con:
+        summary = con.execute("""
+            SELECT COUNT(*) AS requests,
+                   COALESCE(SUM(input_chars),0) AS input_chars,
+                   COALESCE(SUM(output_chars),0) AS output_chars
+            FROM sara_api_usage
+            WHERE developer_id=%s AND created_at >= NOW() - INTERVAL '30 days'
+        """, (developer["id"],)).fetchone()
+    return {"period": "last_30_days", **dict(summary)}
+
+
+@app.get("/api/v1/models")
+def sara_developer_models(request: Request):
+    require_sara_api_key(request)
+    return {"object": "list", "data": [{
+        "id": "sara-1", "object": "model", "owned_by": "sara-ai",
+        "description": "SARA AI conversational model endpoint"
+    }]}
+
+
+@app.post("/api/v1/chat/completions")
+async def sara_developer_chat(body: SaraPublicChatRequest, request: Request):
+    api_key = require_sara_api_key(request)
+    with sara_pg() as con:
+        recent = con.execute("""
+            SELECT COUNT(*) AS total FROM sara_api_usage
+            WHERE api_key_id=%s AND created_at >= NOW() - INTERVAL '1 minute'
+        """, (api_key["key_id"],)).fetchone()["total"]
+    if int(recent) >= SARA_API_RATE_PER_MINUTE:
+        raise HTTPException(429, "SARA API rate limit exceeded. Try again in a minute.")
+    reply, _, mode = await make_ai_reply(body.message.strip())
+    with sara_pg() as con:
+        con.execute("""
+            INSERT INTO sara_api_usage(developer_id,api_key_id,endpoint,status_code,input_chars,output_chars)
+            VALUES(%s,%s,%s,%s,%s,%s)
+        """, (api_key["developer_id"], api_key["key_id"], "/api/v1/chat/completions",
+              200, len(body.message), len(reply)))
+    return {
+        "id": "chatcmpl-" + uuid.uuid4().hex,
+        "object": "chat.completion",
+        "created": int(datetime.now(timezone.utc).timestamp()),
+        "model": "sara-1",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": reply},
+            "finish_reason": "stop"
+        }],
+        "provider_mode": mode,
+        "usage": {
+            "prompt_tokens": max(1, len(body.message) // 4),
+            "completion_tokens": max(1, len(reply) // 4),
+            "total_tokens": max(2, (len(body.message) + len(reply)) // 4)
+        }
+    }
+# ======================= END SARA DEVELOPER API =======================
 
 @app.get("/health")
 def health():
