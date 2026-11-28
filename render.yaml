@@ -31,5 +31,13 @@ services:
         sync: false
       - key: SARA_TIMEZONE
         value: Asia/Kolkata
+      - key: DATABASE_URL
+        sync: false
+      - key: SARA_KEY_PEPPER
+        sync: false
+      - key: SARA_JWT_SECRET
+        sync: false
+      - key: SARA_API_KEY_PREFIX
+        value: sk_sara_
       - key: PARENT_DASHBOARD_TOKEN
         sync: false
