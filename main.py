@@ -34,6 +34,11 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 SARA_TTS_MODEL = os.getenv("SARA_TTS_MODEL", "gemini-3.8-flash-tts").strip()
 SARA_TTS_VOICE = os.getenv("SARA_TTS_VOICE", "Kore").strip()
+# ESP32 VAD can send up to 9 seconds of 8 kHz, mono, signed 16-bit PCM.
+# 8,000 samples/sec * 2 bytes/sample * 9 sec = 144,000 bytes.
+# Keep a little headroom while enforcing the same cap at every receive/validation stage.
+MAX_VOICE_PCM_BYTES = 150_000
+MAX_VOICE_WAV_BYTES = MAX_VOICE_PCM_BYTES + 44
 TIMEZONE = ZoneInfo(os.getenv("SARA_TIMEZONE", "Asia/Kolkata"))
 DB_PATH = os.getenv("SARA_DB_PATH", "sara_data.db")
 PARENT_DASHBOARD_TOKEN = os.getenv("PARENT_DASHBOARD_TOKEN", "").strip()
@@ -572,21 +577,38 @@ async def generate_sara_speech(text: str) -> bytes:
 
 
 async def understand_audio(wav_bytes: bytes):
-    """Transcribe and respond to one short WAV recording using Gemini audio input."""
+    """Transcribe one WAV recording using Gemini audio input."""
     fallback_text = "I couldn't hear that clearly. Please try saying it again."
-    if not GEMINI_API_KEY or genai is None or types is None:
-        return "", fallback_text, TRACKS["retry"], "fallback"
+    if not GEMINI_API_KEY:
+        log.error("Voice recognition unavailable: GEMINI_API_KEY is not configured")
+        return "", fallback_text, TRACKS["retry"], "missing_api_key"
+    if genai is None or types is None:
+        log.error("Voice recognition unavailable: google-genai dependency is not installed")
+        return "", fallback_text, TRACKS["retry"], "missing_dependency"
     try:
         # Reject malformed or oversized uploads before sending them to the model.
-        if len(wav_bytes) < 1000 or len(wav_bytes) > 90000:
+        if len(wav_bytes) < 1000 or len(wav_bytes) > MAX_VOICE_WAV_BYTES:
+            log.warning("Voice WAV rejected: bytes=%d allowed=1000..%d",
+                        len(wav_bytes), MAX_VOICE_WAV_BYTES)
             return "", fallback_text, TRACKS["retry"], "invalid_audio"
         with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
-            if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+            channels = wav.getnchannels()
+            sample_width = wav.getsampwidth()
+            sample_rate = wav.getframerate()
+            frame_count = wav.getnframes()
+            if channels != 1 or sample_width != 2:
+                log.warning("Voice WAV format rejected: channels=%d sample_width=%d",
+                            channels, sample_width)
                 return "", fallback_text, TRACKS["retry"], "invalid_wav"
-            if wav.getframerate() != 8000:
+            if sample_rate != 8000:
+                log.warning("Voice WAV sample rate rejected: %d", sample_rate)
                 return "", fallback_text, TRACKS["retry"], "unsupported_rate"
-            if wav.getnframes() < 3000:
+            if frame_count < 3000:
+                log.warning("Voice WAV too short: frames=%d duration_ms=%.1f",
+                            frame_count, frame_count * 1000 / sample_rate)
                 return "", fallback_text, TRACKS["retry"], "audio_too_short"
+            log.info("Gemini voice request: wav_bytes=%d duration_ms=%.0f sample_rate=%d",
+                     len(wav_bytes), frame_count * 1000 / sample_rate, sample_rate)
 
         prompt = """Listen to this short recording from a child.
 First identify the spoken words, then respond as Sara, a gentle routine companion for children aged 5 to 8.
@@ -615,7 +637,10 @@ If speech is unclear, transcript should be "" and use track 8."""
             track = TRACKS["retry"]
         return transcript, reply or fallback_text, track, "gemini_audio"
     except Exception as exc:
-        log.warning("Gemini audio request failed: %s", type(exc).__name__)
+        # Include a short diagnostic message but never expose the configured API key.
+        error_detail = str(exc).replace(GEMINI_API_KEY, "[redacted]") if GEMINI_API_KEY else str(exc)
+        error_detail = " ".join(error_detail.split())[:300]
+        log.exception("Gemini audio request failed (%s): %s", type(exc).__name__, error_detail)
         return "", fallback_text, TRACKS["retry"], "audio_error"
 
 
@@ -1675,12 +1700,34 @@ async def send_pcm_stream(ws: WebSocket, device_id: str, reply: str, source: str
     log_event(device_id, "voice_output", f"chunked_pcm bytes={len(pcm)} sample_rate={sample_rate}")
 
 
+def pcm_level_stats(pcm: bytearray) -> tuple[int, float]:
+    """Return peak absolute amplitude and RMS for little-endian signed 16-bit PCM."""
+    usable_bytes = len(pcm) - (len(pcm) % 2)
+    if usable_bytes == 0:
+        return 0, 0.0
+    sample_count = usable_bytes // 2
+    peak = 0
+    sum_squares = 0
+    for (sample,) in struct.iter_unpack("<h", memoryview(pcm)[:usable_bytes]):
+        magnitude = abs(sample)
+        if magnitude > peak:
+            peak = magnitude
+        sum_squares += sample * sample
+    return peak, (sum_squares / sample_count) ** 0.5
+
+
 async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, sample_rate: int):
-    """Transcribe one client-delimited utterance and return chunked TTS audio."""
+    """Validate, diagnose, transcribe one client-delimited utterance and return TTS."""
     fallback = "I couldn't hear that clearly. Please try again."
-    if len(pcm) < 6000 or len(pcm) > 64000 or sample_rate not in (8000, 16000):
+    if len(pcm) < 6000 or len(pcm) > MAX_VOICE_PCM_BYTES or sample_rate not in (8000, 16000):
+        log.warning("Voice PCM rejected: bytes=%d sample_rate=%d max_bytes=%d",
+                    len(pcm), sample_rate, MAX_VOICE_PCM_BYTES)
         await ws.send_json({"type": "voice_error", "message": "Audio length or sample rate is not supported."})
         return
+    peak, rms = pcm_level_stats(pcm)
+    duration_ms = len(pcm) * 1000 / (sample_rate * 2)
+    log.info("Voice PCM received: bytes=%d duration_ms=%.0f sample_rate=%d peak=%d rms=%.1f",
+             len(pcm), duration_ms, sample_rate, peak, rms)
     wav_io = io.BytesIO()
     with wave.open(wav_io, "wb") as out:
         out.setnchannels(1); out.setsampwidth(2); out.setframerate(sample_rate); out.writeframes(bytes(pcm))
@@ -1688,6 +1735,7 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
     # Existing recognizer expects 8 kHz. 16 kHz callers should currently send 8 kHz
     # until a proper resampler is enabled; reject rather than mislabel audio.
     if sample_rate != 8000:
+        log.warning("Voice PCM rejected by recognizer: sample_rate=%d", sample_rate)
         await ws.send_json({"type": "voice_error", "message": "Current speech recognizer requires 8000 Hz mono PCM."})
         return
     transcript, fallback_text, fallback_track, mode = await understand_audio(wav_bytes)
@@ -1695,6 +1743,8 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
         reply, track, reply_mode = await handle_child_transcript(device_id, transcript)
     else:
         reply, track, reply_mode = fallback_text or fallback, fallback_track, mode
+    log.info("Voice recognition result: mode=%s transcribed=%s pcm_bytes=%d",
+             reply_mode, bool(transcript), len(pcm))
     log_event(device_id, "voice_input", f"transcribed={bool(transcript)}; mode={reply_mode}")
     await ws.send_json({"type": "voice_result", "transcript": transcript[:300], "text": reply[:240],
                         "mode": reply_mode, "track": track})
@@ -1734,6 +1784,7 @@ async def device_ws(ws: WebSocket, device_id: str):
     await flush_pending(device_id, ws)
     pcm_buffer = bytearray()
     pcm_sample_rate = 8000
+    pcm_overflow = False
     try:
         await ws.send_json({
             "type": "sara_action", "action": "display",
@@ -1745,10 +1796,12 @@ async def device_ws(ws: WebSocket, device_id: str):
                 break
             if packet.get("bytes") is not None:
                 chunk = packet["bytes"]
-                if len(pcm_buffer) + len(chunk) > 64000:
+                if not pcm_overflow and len(pcm_buffer) + len(chunk) > MAX_VOICE_PCM_BYTES:
                     pcm_buffer.clear()
-                    await ws.send_json({"type": "voice_error", "message": "Voice turn exceeded the 4-second buffer limit."})
-                else:
+                    pcm_overflow = True
+                    log.warning("Voice turn buffer limit exceeded: incoming_chunk=%d max_bytes=%d",
+                                len(chunk), MAX_VOICE_PCM_BYTES)
+                elif not pcm_overflow:
                     pcm_buffer.extend(chunk)
                 continue
 
@@ -1761,15 +1814,23 @@ async def device_ws(ws: WebSocket, device_id: str):
 
             if msg_type == "audio_start":
                 pcm_buffer.clear()
+                pcm_overflow = False
                 pcm_sample_rate = int(data.get("sample_rate", 8000))
+                log.info("Voice turn started: sample_rate=%d", pcm_sample_rate)
                 if pcm_sample_rate not in (8000, 16000):
                     await ws.send_json({"type": "voice_error", "message": "Use 8000 or 16000 Hz mono PCM."})
                 else:
                     await ws.send_json({"type": "audio_ready", "codec": "pcm_s16le", "sample_rate": pcm_sample_rate})
                 continue
             elif msg_type == "audio_end":
-                await process_pcm_utterance(ws, device_id, pcm_buffer, pcm_sample_rate)
+                if pcm_overflow:
+                    log.warning("Voice turn discarded after buffer overflow")
+                    await ws.send_json({"type": "voice_error", "message": "Voice turn exceeded the 9-second audio limit. Please try a shorter turn."})
+                else:
+                    log.info("Voice turn ended: bytes=%d sample_rate=%d", len(pcm_buffer), pcm_sample_rate)
+                    await process_pcm_utterance(ws, device_id, pcm_buffer, pcm_sample_rate)
                 pcm_buffer.clear()
+                pcm_overflow = False
                 continue
 
             if msg_type in ("device_event", "event"):
