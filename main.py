@@ -75,7 +75,7 @@ async def gemini_generate_content_with_retry(client, *, stage: str, **kwargs):
             try:
                 status = int(status)
             except (TypeError, ValueError):
-                match = re.search(r"(?:HTTP|status|code)[^0-9]{0,12}(429|500|502|503|504)\\b", str(exc), re.I)
+                match = re.search(r"\\b(429|500|502|503|504)\\b", str(exc))
                 status = int(match.group(1)) if match else None
             if status not in retryable_statuses or attempt == max_attempts - 1:
                 raise
@@ -542,7 +542,7 @@ Child's message: {message[:500]}"""
 
 
 async def generate_sara_speech(text: str) -> bytes:
-    """Generate a WAV speech response with Gemini TTS. Does not change DFPlayer behavior."""
+    """Generate a WAV speech response with Gemini TTS."""
     if not GEMINI_API_KEY or genai is None or types is None:
         raise RuntimeError("Gemini is not configured")
 
