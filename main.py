@@ -66,6 +66,11 @@ TRACKS = {
 }
 clients: dict[str, WebSocket] = {}
 parent_clients: dict[str, set[WebSocket]] = {}
+# Cloud-side conversational gate for VAD devices. This is an interim interaction
+# gate, not an on-device acoustic wake-word model: VAD audio still reaches STT.
+SARA_WAKE_WORD_REQUIRED = os.getenv("SARA_WAKE_WORD_REQUIRED", "true").strip().lower() not in {"0", "false", "no", "off"}
+SARA_WAKE_SESSION_SECONDS = max(5, min(120, int(os.getenv("SARA_WAKE_SESSION_SECONDS", "25"))))
+wake_sessions: dict[str, float] = {}
 client_lock = asyncio.Lock()
 scheduler_task = None
 notification_task = None
@@ -2287,17 +2292,34 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
         await ws.send_json({"type": "voice_error", "message": "Current speech recognizer requires 8000 Hz mono PCM."})
         return
     transcript, fallback_text, fallback_track, mode = await understand_audio(wav_bytes)
-    if transcript:
-        reply, track, reply_mode = await handle_child_transcript(device_id, transcript)
+    accepted_transcript = transcript
+    wake_match = re.match(r"^(?:hey|hi)?\\s*sara\\b[\\s,.:!?-]*", transcript, flags=re.IGNORECASE) if transcript else None
+    wake_activated = bool(wake_match)
+    if SARA_WAKE_WORD_REQUIRED and transcript:
+        now_mono = asyncio.get_running_loop().time()
+        session_until = wake_sessions.get(device_id, 0.0)
+        if wake_activated:
+            accepted_transcript = transcript[wake_match.end():].strip()
+            wake_sessions[device_id] = now_mono + SARA_WAKE_SESSION_SECONDS
+        elif now_mono <= session_until:
+            wake_sessions[device_id] = now_mono + SARA_WAKE_SESSION_SECONDS
+        else:
+            log.info("Wake gate ignored speech for device=%s; no wake phrase/session", device_id)
+            await ws.send_json({"type": "wake_word_required", "text": "", "session_seconds": SARA_WAKE_SESSION_SECONDS})
+            return
+    if wake_activated and not accepted_transcript:
+        reply, track, reply_mode = "I'm here! What would you like to ask me?", TRACKS["encouragement"], "wake_word"
+    elif accepted_transcript:
+        reply, track, reply_mode = await handle_child_transcript(device_id, accepted_transcript)
     else:
         reply, track, reply_mode = fallback_text or fallback, fallback_track, mode
-    log.info("Voice recognition result: mode=%s transcribed=%s pcm_bytes=%d",
-             reply_mode, bool(transcript), len(pcm))
-    log_event(device_id, "voice_input", f"transcribed={bool(transcript)}; mode={reply_mode}")
-    if transcript:
-        await notify_parent(device_id, {"type": "child_message", "transcript": transcript[:300],
+    log.info("Voice recognition result: mode=%s transcribed=%s wake_activated=%s pcm_bytes=%d",
+             reply_mode, bool(transcript), wake_activated, len(pcm))
+    log_event(device_id, "voice_input", f"transcribed={bool(transcript)}; mode={reply_mode}; wake={wake_activated}")
+    if accepted_transcript:
+        await notify_parent(device_id, {"type": "child_message", "transcript": accepted_transcript[:300],
                                         "reply": reply[:240], "source": "device_voice"})
-    await ws.send_json({"type": "voice_result", "transcript": transcript[:300], "text": reply[:240],
+    await ws.send_json({"type": "voice_result", "transcript": accepted_transcript[:300], "text": reply[:240],
                         "mode": reply_mode, "track": track})
     if has_tts_provider():
         try:
