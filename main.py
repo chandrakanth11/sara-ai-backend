@@ -2217,134 +2217,40 @@ def device_logs(limit: int = 100, x_parent_token: str | None = Header(default=No
 
 
 
-async def stream_gemini_speech_chunks(text: str):
-    """Yield Gemini 3.8 TTS PCM chunks while synthesis is still running."""
-    if not (GEMINI_API_KEY and genai is not None and types is not None):
-        raise RuntimeError("Gemini streaming TTS is not configured")
-
-    clean_text = " ".join(str(text).split())[:240]
-    prompt = (
-        "Speak these exact words in a gentle, motherly, warm and reassuring female voice. "
-        "Use clear English, a moderate pace and natural pauses. Do not add or omit words. "
-        "Text to speak: " + clean_text
-    )
-    client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
-    config = types.GenerateContentConfig(
-        response_modalities=["AUDIO"],
-        speech_config=types.SpeechConfig(
-            voice_config=types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=SARA_TTS_VOICE)
-            )
-        ),
-    )
-    response_stream = client.models.generate_content_stream(
-        model=SARA_TTS_MODEL, contents=prompt, config=config
-    )
-
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue = asyncio.Queue(maxsize=8)
-    finished = object()
-
-    def produce():
-        try:
-            for response in response_stream:
-                for candidate in (getattr(response, "candidates", None) or []):
-                    content = getattr(candidate, "content", None)
-                    for part in (getattr(content, "parts", None) or []):
-                        inline_data = getattr(part, "inline_data", None)
-                        data = getattr(inline_data, "data", None) if inline_data else None
-                        if data:
-                            chunk = data.encode("latin1") if isinstance(data, str) else bytes(data)
-                            if chunk:
-                                asyncio.run_coroutine_threadsafe(queue.put(chunk), loop).result()
-        except Exception as exc:
-            asyncio.run_coroutine_threadsafe(queue.put(("stream_error", exc)), loop).result()
-        finally:
-            asyncio.run_coroutine_threadsafe(queue.put(finished), loop).result()
-
-    worker = asyncio.create_task(asyncio.to_thread(produce))
-    while True:
-        item = await queue.get()
-        if item is finished:
-            break
-        if isinstance(item, tuple) and item and item[0] == "stream_error":
-            await worker
-            raise item[1]
-        yield item
-    await worker
-
-
 async def send_pcm_stream(ws: WebSocket, device_id: str, reply: str, source: str = "voice"):
-    """Stream synthesized PCM to the device as it arrives; fall back to OpenAI if needed."""
-    clean_text = " ".join(str(reply).split())[:240]
-    if not clean_text:
-        raise ValueError("Speech text is empty")
+    """Send Sara TTS as framed PCM chunks over the already-authenticated socket.
 
-    stream_started = False
-    total_bytes = 0
+    TTS is synthesized per short response, then transported incrementally. This is
+    chunked playback transport (not token-by-token/live TTS synthesis).
+    """
+    wav_bytes = await generate_sara_speech(reply)
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+        channels = wav.getnchannels()
+        sample_width = wav.getsampwidth()
+        sample_rate = wav.getframerate()
+        frame_count = wav.getnframes()
+        if channels != 1 or sample_width != 2:
+            raise ValueError(f"TTS output must be mono 16-bit PCM (channels={channels}, width={sample_width})")
+        pcm = wav.readframes(frame_count)
+    if not pcm:
+        raise ValueError("TTS WAV decoded to an empty PCM stream")
+    log.info("TTS WAV decoded: bytes=%d pcm_bytes=%d sample_rate=%d channels=%d frames=%d duration_ms=%.0f",
+             len(wav_bytes), len(pcm), sample_rate, channels, frame_count,
+             frame_count * 1000 / sample_rate)
+    await ws.send_json({"type": "audio_start", "codec": "pcm_s16le", "sample_rate": sample_rate,
+                        "channels": 1, "source": source, "text": reply[:240]})
+    chunk_bytes = 4096
     chunks_sent = 0
-
-    async def begin_stream(sample_rate: int, provider: str):
-        await ws.send_json({
-            "type": "audio_start", "codec": "pcm_s16le", "sample_rate": sample_rate,
-            "channels": 1, "source": source, "provider": provider, "text": clean_text,
-        })
-
-    async def send_wav_fallback(wav_bytes: bytes, provider: str):
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
-            channels, sample_width, sample_rate = wav.getnchannels(), wav.getsampwidth(), wav.getframerate()
-            pcm = wav.readframes(wav.getnframes())
-        if channels != 1 or sample_width != 2 or sample_rate != 24000:
-            raise ValueError(
-                f"TTS fallback must be mono 16-bit 24000 Hz PCM (channels={channels}, width={sample_width}, rate={sample_rate})"
-            )
-        if not pcm:
-            raise ValueError("TTS fallback contained no PCM audio")
-        await begin_stream(sample_rate, provider)
-        for offset in range(0, len(pcm), 4096):
-            await ws.send_bytes(pcm[offset:offset + 4096])
-        await ws.send_json({"type": "audio_end", "bytes": len(pcm), "sample_rate": sample_rate,
-                            "provider": provider})
-        log_event(device_id, "voice_output", f"provider={provider} pcm_bytes={len(pcm)} sample_rate={sample_rate}")
-
-    if GEMINI_API_KEY and genai is not None and types is not None:
-        started_at = asyncio.get_running_loop().time()
-        log.info("Streaming TTS started: provider=gemini model=%s voice=%s chars=%d",
-                 SARA_TTS_MODEL, SARA_TTS_VOICE, len(clean_text))
-        try:
-            async for pcm_chunk in stream_gemini_speech_chunks(clean_text):
-                if not stream_started:
-                    await begin_stream(24000, "gemini")
-                    stream_started = True
-                # Preserve 16-bit sample alignment if a provider chunk is oddly sized.
-                if len(pcm_chunk) % 2:
-                    pcm_chunk = pcm_chunk[:-1]
-                if pcm_chunk:
-                    await ws.send_bytes(pcm_chunk)
-                    total_bytes += len(pcm_chunk)
-                    chunks_sent += 1
-            if not stream_started or total_bytes == 0:
-                raise RuntimeError("Gemini streaming TTS returned no PCM audio")
-            await ws.send_json({"type": "audio_end", "bytes": total_bytes, "chunks": chunks_sent,
-                                "sample_rate": 24000, "provider": "gemini"})
-            log.info("Streaming TTS completed: provider=gemini chunks=%d bytes=%d elapsed_ms=%.0f",
-                     chunks_sent, total_bytes, (asyncio.get_running_loop().time() - started_at) * 1000)
-            log_event(device_id, "voice_output", f"provider=gemini streaming_pcm bytes={total_bytes} chunks={chunks_sent}")
-            return
-        except Exception as exc:
-            if stream_started:
-                # Do not append a second provider's voice to a partially played response.
-                log.exception("Gemini streaming TTS failed after playback began (%s)", type(exc).__name__)
-                raise RuntimeError("Streaming speech was interrupted") from exc
-            log.warning("Gemini streaming TTS unavailable before first audio chunk; trying OpenAI (%s)",
-                        type(exc).__name__)
-
-    if OPENAI_API_KEY:
-        wav_bytes = await openai_speech_wav(clean_text)
-        await send_wav_fallback(wav_bytes, "openai_fallback")
-        return
-
-    raise RuntimeError("No streaming or fallback speech provider is configured")
+    log.info("TTS WebSocket binary delivery started: pcm_bytes=%d chunk_bytes=%d",
+             len(pcm), chunk_bytes)
+    for offset in range(0, len(pcm), chunk_bytes):
+        await ws.send_bytes(pcm[offset:offset + chunk_bytes])
+        chunks_sent += 1
+        await asyncio.sleep(0)
+    await ws.send_json({"type": "audio_end", "bytes": len(pcm), "chunks": chunks_sent})
+    log.info("TTS WebSocket binary delivery completed: chunks=%d pcm_bytes=%d",
+             chunks_sent, len(pcm))
+    log_event(device_id, "voice_output", f"chunked_pcm bytes={len(pcm)} sample_rate={sample_rate}")
 
 
 def pcm_level_stats(pcm: bytearray) -> tuple[int, float]:
