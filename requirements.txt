@@ -1,5 +1,5 @@
 fastapi==0.115.12
 uvicorn[standard]==0.34.0
-google-genai
+google-genai>=2.33.0
 httpx
 psycopg[binary]>=3.2,<4
