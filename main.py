@@ -2406,17 +2406,19 @@ Never encourage secrecy from parents or trusted adults. If the child says they a
 Do not give instructions for dangerous activities, self-harm, weapons or meeting strangers.
 Be honest about your abilities. You cannot see or locate the child unless the device explicitly provides that information.
 Use English unless the child clearly speaks another language."""
-        config = {
-            "response_modalities": ["AUDIO"],
-            "system_instruction": live_instruction,
-            "speech_config": {
-                "voice_config": {
-                    "prebuilt_voice_config": {"voice_name": SARA_TTS_VOICE}
-                }
-            },
-            "input_audio_transcription": {},
-            "output_audio_transcription": {},
-        }
+        config = types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            system_instruction=live_instruction,
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=SARA_TTS_VOICE
+                    )
+                )
+            ),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+        )
         async with client.aio.live.connect(model=SARA_LIVE_MODEL, config=config) as session:
             await ws.send_json({
                 "type": "live_ready", "model": SARA_LIVE_MODEL,
@@ -2513,6 +2515,9 @@ Use English unless the child clearly speaks another language."""
                         message = {"type": raw}
                     if message.get("type") in ("live_stop", "disconnect"):
                         break
+                    if message.get("type") in ("audio_end", "live_audio_end"):
+                        await session.send_realtime_input(audio_stream_end=True)
+                        continue
                     if message.get("type") == "live_ping":
                         await send_json_safe({"type": "live_pong"})
             finally:
