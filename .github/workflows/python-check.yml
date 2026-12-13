@@ -2,7 +2,7 @@ name: Python syntax check
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feature/sara-gemini-live-bridge]
   push:
     branches: [main, feature/sara-ai-provider-failover]
 

@@ -41,6 +41,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 SARA_TTS_MODEL = os.getenv("SARA_TTS_MODEL", "gemini-3.8-flash-tts").strip()
 SARA_TTS_VOICE = os.getenv("SARA_TTS_VOICE", "Kore").strip()
+SARA_LIVE_MODEL = os.getenv("SARA_LIVE_MODEL", "gemini-live-2.5-flash-preview").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip()
 OPENAI_STT_MODEL = os.getenv("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe").strip()
@@ -71,6 +72,10 @@ parent_clients: dict[str, set[WebSocket]] = {}
 SARA_WAKE_WORD_REQUIRED = os.getenv("SARA_WAKE_WORD_REQUIRED", "true").strip().lower() not in {"0", "false", "no", "off"}
 SARA_WAKE_SESSION_SECONDS = max(5, min(120, int(os.getenv("SARA_WAKE_SESSION_SECONDS", "25"))))
 wake_sessions: dict[str, float] = {}
+# Short-lived per-device conversation context; deliberately RAM-only (no child transcript persistence).
+child_conversations: dict[str, dict[str, Any]] = {}
+CHILD_CONTEXT_TURNS = 6
+CHILD_CONTEXT_TTL_SECONDS = 600
 client_lock = asyncio.Lock()
 scheduler_task = None
 notification_task = None
@@ -667,15 +672,49 @@ def parse_ai_json(raw: str, fallback_text: str, fallback_track: int):
         return fallback_text, fallback_track
 
 
-async def make_ai_reply(message: str):
+def child_conversation_context(device_id: str) -> list[dict[str, str]]:
+    """Return recent in-memory turns; expire idle sessions and never persist child text."""
+    session = child_conversations.get(device_id)
+    if not session:
+        return []
+    now = asyncio.get_running_loop().time()
+    if now - session["updated"] > CHILD_CONTEXT_TTL_SECONDS:
+        child_conversations.pop(device_id, None)
+        return []
+    return list(session["turns"])
+
+
+def remember_child_turn(device_id: str, user_text: str, assistant_text: str) -> None:
+    """Keep only a small, short-lived conversation window in process memory."""
+    now = asyncio.get_running_loop().time()
+    session = child_conversations.setdefault(device_id, {"updated": now, "turns": []})
+    session["turns"].extend([
+        {"role": "child", "text": " ".join(str(user_text).split())[:300]},
+        {"role": "sara", "text": " ".join(str(assistant_text).split())[:240]},
+    ])
+    session["turns"] = session["turns"][-(CHILD_CONTEXT_TURNS * 2):]
+    session["updated"] = now
+
+
+async def make_ai_reply(message: str, device_id: str | None = None):
     fallback_text, fallback_track = fallback_reply(message)
-    prompt = f"""You are Sara, a gentle, caring routine companion for children aged 5 to 8.
-Use simple, warm English and keep the response short.
-Never ask for private information. If the child may be in danger, tell them to contact a trusted adult immediately. You are not an emergency service.
-Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
-5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
-Return only JSON: {{"reply":"short response","track":7}}
-Child's message: {message[:500]}"""
+    history = child_conversation_context(device_id) if device_id else []
+    history_text = "\n".join(
+        ("Child: " if item["role"] == "child" else "SARA: ") + item["text"]
+        for item in history
+    )
+    prompt = f"""You are SARA, a kind, patient, motherly-voiced AI companion for children aged 5 to 8.
+Speak in simple, warm, natural English. Keep most answers to one or two short sentences.
+Be genuinely conversational: use the recent conversation when it helps, answer follow-up questions in context, and ask at most one gentle follow-up question when useful.
+Be truthful about what you know. Never claim to see, hear, locate, or protect the child unless the device actually provided that information.
+Never ask for a child's full name, address, school, phone number, passwords, photos, or other private information.
+Never encourage secrecy from parents or trusted adults. If a child mentions danger, injury, abuse, being lost, or feeling unsafe, calmly encourage them to go to a trusted grown-up immediately. For an immediate emergency, tell them to ask a nearby adult to contact local emergency services. You are not an emergency service.
+Do not provide instructions for dangerous activities, self-harm, weapons, or meeting strangers.
+Choose one legacy routine track number only for compatibility: 1 welcome, 2 reminder, 3 celebration, 5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
+Return only JSON: {{"reply":"short child-friendly response","track":7}}
+Recent conversation (may be empty):
+{history_text or "(none)"}
+Child's latest message: {message[:500]}"""
     if GEMINI_API_KEY and genai is not None:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
@@ -684,6 +723,8 @@ Child's message: {message[:500]}"""
             )
             reply, track = parse_ai_json(result.text, fallback_text, fallback_track)
             if reply:
+                if device_id:
+                    remember_child_turn(device_id, message, reply)
                 return reply, track, "gemini"
         except Exception as exc:
             log.warning("Gemini text request failed; trying secondary provider (%s)", type(exc).__name__)
@@ -691,9 +732,13 @@ Child's message: {message[:500]}"""
         try:
             raw = await openai_chat_text(prompt, stage="child_reply", max_tokens=140)
             reply, track = parse_ai_json(raw, fallback_text, fallback_track)
+            if device_id:
+                remember_child_turn(device_id, message, reply)
             return reply, track, "openai_fallback"
         except Exception as exc:
             log.warning("OpenAI child reply fallback failed: %s", type(exc).__name__)
+    if device_id:
+        remember_child_turn(device_id, message, fallback_text)
     return fallback_text, fallback_track, "offline_fallback"
 
 async def generate_sara_speech(text: str) -> bytes:
@@ -882,7 +927,7 @@ async def handle_child_transcript(device_id: str, transcript: str):
 
     if not settings["conversation_enabled"]:
         return "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control"
-    reply, track, mode = await make_ai_reply(transcript or "Hello Sara")
+    reply, track, mode = await make_ai_reply(transcript or "Hello Sara", device_id=device_id)
     # Never persist the raw transcript or recording.
     log_event(device_id, "companion_chat", f"response_mode={mode}")
     return reply, track, mode
@@ -2334,6 +2379,163 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
         await ws.send_json({"type": "voice_text_fallback", "text": reply[:240]})
 
 
+@app.websocket("/ws/live/{device_id}")
+async def sara_live_ws(ws: WebSocket, device_id: str):
+    """Authenticated low-latency Gemini Live bridge; keeps device events on /ws/voice."""
+    await ws.accept()
+    try:
+        if not DEVICE_AUTH_TOKEN or genai is None or types is None or not GEMINI_API_KEY:
+            await ws.close(code=1011, reason="Live voice is not configured")
+            return
+        auth_raw = await asyncio.wait_for(ws.receive_text(), timeout=10)
+        auth_data = json.loads(auth_raw)
+        supplied_token = str(auth_data.get("token", "")) if auth_data.get("type") == "device_auth" else ""
+        if not supplied_token or not secrets.compare_digest(supplied_token, DEVICE_AUTH_TOKEN):
+            await ws.close(code=1008, reason="Device authorization failed")
+            return
+        settings = companion_settings(device_id)
+        if not settings.get("conversation_enabled", True):
+            await ws.close(code=1008, reason="Conversation is paused by parent")
+            return
+
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        live_instruction = """You are SARA, a gentle, patient, motherly-voiced AI companion for a child aged 5 to 8.
+Speak in simple, warm English with short, age-appropriate answers. Be kind, curious and encouraging.
+Never ask for private information such as full name, address, school, phone number, passwords or photos.
+Never encourage secrecy from parents or trusted adults. If the child says they are hurt, in danger, lost, frightened or unsafe, calmly encourage them to find a trusted grown-up immediately. For an immediate emergency, tell them to ask a nearby adult to contact local emergency services. You are not an emergency service.
+Do not give instructions for dangerous activities, self-harm, weapons or meeting strangers.
+Be honest about your abilities. You cannot see or locate the child unless the device explicitly provides that information.
+Use English unless the child clearly speaks another language."""
+        config = types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            system_instruction=live_instruction,
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=SARA_TTS_VOICE
+                    )
+                )
+            ),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+        )
+        async with client.aio.live.connect(model=SARA_LIVE_MODEL, config=config) as session:
+            await ws.send_json({
+                "type": "live_ready", "model": SARA_LIVE_MODEL,
+                "input_sample_rate": 16000, "output_sample_rate": 24000,
+                "codec": "pcm_s16le", "vad": "gemini_server",
+            })
+            send_lock = asyncio.Lock()
+
+            async def send_json_safe(payload: dict[str, Any]):
+                async with send_lock:
+                    await ws.send_json(payload)
+
+            async def receive_gemini():
+                audio_open = False
+                audio_bytes = 0
+                try:
+                    async for response in session.receive():
+                        content = getattr(response, "server_content", None)
+                        if content is None:
+                            continue
+                        if getattr(content, "interrupted", False):
+                            if audio_open:
+                                await send_json_safe({"type": "audio_end", "interrupted": True,
+                                                      "bytes": audio_bytes, "sample_rate": 24000})
+                            audio_open = False
+                            audio_bytes = 0
+                            await send_json_safe({"type": "audio_interrupt"})
+                        input_tx = getattr(content, "input_transcription", None)
+                        input_text = str(getattr(input_tx, "text", "") or "").strip()
+                        if input_text:
+                            await notify_parent(device_id, {
+                                "type": "child_message", "transcript": input_text[:300],
+                                "source": "gemini_live",
+                            })
+                        output_tx = getattr(content, "output_transcription", None)
+                        output_text = str(getattr(output_tx, "text", "") or "").strip()
+                        if output_text:
+                            await send_json_safe({"type": "live_transcript", "text": output_text[:240]})
+                        model_turn = getattr(content, "model_turn", None)
+                        for part in (getattr(model_turn, "parts", None) or []):
+                            inline = getattr(part, "inline_data", None)
+                            data = getattr(inline, "data", None) if inline else None
+                            if not data:
+                                continue
+                            pcm = data.encode("latin1") if isinstance(data, str) else bytes(data)
+                            if not pcm:
+                                continue
+                            if not audio_open:
+                                await send_json_safe({
+                                    "type": "audio_start", "codec": "pcm_s16le",
+                                    "sample_rate": 24000, "channels": 1,
+                                    "source": "gemini_live", "provider": "gemini",
+                                })
+                                audio_open = True
+                            # Maintain 16-bit sample alignment for each WebSocket frame.
+                            if len(pcm) % 2:
+                                pcm = pcm[:-1]
+                            if pcm:
+                                async with send_lock:
+                                    await ws.send_bytes(pcm)
+                                audio_bytes += len(pcm)
+                        if getattr(content, "turn_complete", False):
+                            if audio_open:
+                                await send_json_safe({"type": "audio_end", "bytes": audio_bytes,
+                                                      "sample_rate": 24000, "provider": "gemini"})
+                            audio_open = False
+                            audio_bytes = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("Gemini Live receive loop ended (%s)", type(exc).__name__)
+                    try:
+                        await send_json_safe({"type": "live_error", "message": "Live voice connection ended."})
+                    except Exception:
+                        pass
+
+            receiver = asyncio.create_task(receive_gemini())
+            try:
+                while True:
+                    packet = await ws.receive()
+                    if packet.get("type") == "websocket.disconnect":
+                        break
+                    if packet.get("bytes") is not None:
+                        chunk = packet["bytes"]
+                        if chunk:
+                            await session.send_realtime_input(
+                                audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
+                            )
+                        continue
+                    raw = packet.get("text") or ""
+                    try:
+                        message = json.loads(raw)
+                    except json.JSONDecodeError:
+                        message = {"type": raw}
+                    if message.get("type") in ("live_stop", "disconnect"):
+                        break
+                    if message.get("type") in ("audio_end", "live_audio_end"):
+                        await session.send_realtime_input(audio_stream_end=True)
+                        continue
+                    if message.get("type") == "live_ping":
+                        await send_json_safe({"type": "live_pong"})
+            finally:
+                receiver.cancel()
+                try:
+                    await receiver
+                except asyncio.CancelledError:
+                    pass
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        log.exception("SARA Live WebSocket failed (%s)", type(exc).__name__)
+        try:
+            await ws.close(code=1011, reason="Live voice session failed")
+        except Exception:
+            pass
+
+
 @app.websocket("/ws/voice/{device_id}")
 async def device_ws(ws: WebSocket, device_id: str):
     await ws.accept()
@@ -2425,7 +2627,7 @@ async def device_ws(ws: WebSocket, device_id: str):
                     await send_voice_response(device_id, "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control")
                 else:
                     message = str(data.get("message", ""))[:300]
-                    reply, track, mode = await make_ai_reply(message)
+                    reply, track, mode = await make_ai_reply(message, device_id=device_id)
                     await send_voice_response(device_id, reply, track, "device_chat", mode=mode)
                     await notify_parent(device_id, {"type": "child_message", "transcript": message[:300],
                                                     "reply": reply[:240], "source": "device_chat"})
@@ -2437,7 +2639,7 @@ async def device_ws(ws: WebSocket, device_id: str):
                     await send_voice_response(device_id, "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control")
                 else:
                     message = str(data.get("message", ""))[:300]
-                    reply, track, mode = await make_ai_reply(message)
+                    reply, track, mode = await make_ai_reply(message, device_id=device_id)
                     await send_voice_response(device_id, reply, track, "companion_chat", mode=mode)
                     await notify_parent(device_id, {"type": "child_message", "transcript": message[:300],
                                                     "reply": reply[:240], "source": "companion_chat"})
