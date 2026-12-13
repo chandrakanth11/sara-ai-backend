@@ -71,6 +71,10 @@ parent_clients: dict[str, set[WebSocket]] = {}
 SARA_WAKE_WORD_REQUIRED = os.getenv("SARA_WAKE_WORD_REQUIRED", "true").strip().lower() not in {"0", "false", "no", "off"}
 SARA_WAKE_SESSION_SECONDS = max(5, min(120, int(os.getenv("SARA_WAKE_SESSION_SECONDS", "25"))))
 wake_sessions: dict[str, float] = {}
+# Short-lived per-device conversation context; deliberately RAM-only (no child transcript persistence).
+child_conversations: dict[str, dict[str, Any]] = {}
+CHILD_CONTEXT_TURNS = 6
+CHILD_CONTEXT_TTL_SECONDS = 600
 client_lock = asyncio.Lock()
 scheduler_task = None
 notification_task = None
@@ -667,15 +671,49 @@ def parse_ai_json(raw: str, fallback_text: str, fallback_track: int):
         return fallback_text, fallback_track
 
 
-async def make_ai_reply(message: str):
+def child_conversation_context(device_id: str) -> list[dict[str, str]]:
+    """Return recent in-memory turns; expire idle sessions and never persist child text."""
+    session = child_conversations.get(device_id)
+    if not session:
+        return []
+    now = asyncio.get_running_loop().time()
+    if now - session["updated"] > CHILD_CONTEXT_TTL_SECONDS:
+        child_conversations.pop(device_id, None)
+        return []
+    return list(session["turns"])
+
+
+def remember_child_turn(device_id: str, user_text: str, assistant_text: str) -> None:
+    """Keep only a small, short-lived conversation window in process memory."""
+    now = asyncio.get_running_loop().time()
+    session = child_conversations.setdefault(device_id, {"updated": now, "turns": []})
+    session["turns"].extend([
+        {"role": "child", "text": " ".join(str(user_text).split())[:300]},
+        {"role": "sara", "text": " ".join(str(assistant_text).split())[:240]},
+    ])
+    session["turns"] = session["turns"][-(CHILD_CONTEXT_TURNS * 2):]
+    session["updated"] = now
+
+
+async def make_ai_reply(message: str, device_id: str | None = None):
     fallback_text, fallback_track = fallback_reply(message)
-    prompt = f"""You are Sara, a gentle, caring routine companion for children aged 5 to 8.
-Use simple, warm English and keep the response short.
-Never ask for private information. If the child may be in danger, tell them to contact a trusted adult immediately. You are not an emergency service.
-Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
-5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
-Return only JSON: {{"reply":"short response","track":7}}
-Child's message: {message[:500]}"""
+    history = child_conversation_context(device_id) if device_id else []
+    history_text = "\n".join(
+        ("Child: " if item["role"] == "child" else "SARA: ") + item["text"]
+        for item in history
+    )
+    prompt = f"""You are SARA, a kind, patient, motherly-voiced AI companion for children aged 5 to 8.
+Speak in simple, warm, natural English. Keep most answers to one or two short sentences.
+Be genuinely conversational: use the recent conversation when it helps, answer follow-up questions in context, and ask at most one gentle follow-up question when useful.
+Be truthful about what you know. Never claim to see, hear, locate, or protect the child unless the device actually provided that information.
+Never ask for a child's full name, address, school, phone number, passwords, photos, or other private information.
+Never encourage secrecy from parents or trusted adults. If a child mentions danger, injury, abuse, being lost, or feeling unsafe, calmly encourage them to go to a trusted grown-up immediately. For an immediate emergency, tell them to ask a nearby adult to contact local emergency services. You are not an emergency service.
+Do not provide instructions for dangerous activities, self-harm, weapons, or meeting strangers.
+Choose one legacy routine track number only for compatibility: 1 welcome, 2 reminder, 3 celebration, 5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
+Return only JSON: {{"reply":"short child-friendly response","track":7}}
+Recent conversation (may be empty):
+{history_text or "(none)"}
+Child's latest message: {message[:500]}"""
     if GEMINI_API_KEY and genai is not None:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
@@ -684,6 +722,8 @@ Child's message: {message[:500]}"""
             )
             reply, track = parse_ai_json(result.text, fallback_text, fallback_track)
             if reply:
+                if device_id:
+                    remember_child_turn(device_id, message, reply)
                 return reply, track, "gemini"
         except Exception as exc:
             log.warning("Gemini text request failed; trying secondary provider (%s)", type(exc).__name__)
@@ -691,9 +731,13 @@ Child's message: {message[:500]}"""
         try:
             raw = await openai_chat_text(prompt, stage="child_reply", max_tokens=140)
             reply, track = parse_ai_json(raw, fallback_text, fallback_track)
+            if device_id:
+                remember_child_turn(device_id, message, reply)
             return reply, track, "openai_fallback"
         except Exception as exc:
             log.warning("OpenAI child reply fallback failed: %s", type(exc).__name__)
+    if device_id:
+        remember_child_turn(device_id, message, fallback_text)
     return fallback_text, fallback_track, "offline_fallback"
 
 async def generate_sara_speech(text: str) -> bytes:
@@ -882,7 +926,7 @@ async def handle_child_transcript(device_id: str, transcript: str):
 
     if not settings["conversation_enabled"]:
         return "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control"
-    reply, track, mode = await make_ai_reply(transcript or "Hello Sara")
+    reply, track, mode = await make_ai_reply(transcript or "Hello Sara", device_id=device_id)
     # Never persist the raw transcript or recording.
     log_event(device_id, "companion_chat", f"response_mode={mode}")
     return reply, track, mode
@@ -2425,7 +2469,7 @@ async def device_ws(ws: WebSocket, device_id: str):
                     await send_voice_response(device_id, "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control")
                 else:
                     message = str(data.get("message", ""))[:300]
-                    reply, track, mode = await make_ai_reply(message)
+                    reply, track, mode = await make_ai_reply(message, device_id=device_id)
                     await send_voice_response(device_id, reply, track, "device_chat", mode=mode)
                     await notify_parent(device_id, {"type": "child_message", "transcript": message[:300],
                                                     "reply": reply[:240], "source": "device_chat"})
@@ -2437,7 +2481,7 @@ async def device_ws(ws: WebSocket, device_id: str):
                     await send_voice_response(device_id, "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control")
                 else:
                     message = str(data.get("message", ""))[:300]
-                    reply, track, mode = await make_ai_reply(message)
+                    reply, track, mode = await make_ai_reply(message, device_id=device_id)
                     await send_voice_response(device_id, reply, track, "companion_chat", mode=mode)
                     await notify_parent(device_id, {"type": "child_message", "transcript": message[:300],
                                                     "reply": reply[:240], "source": "companion_chat"})
