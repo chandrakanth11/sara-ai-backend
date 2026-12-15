@@ -2486,12 +2486,12 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
 
 @app.websocket("/ws/live/{device_id}")
 async def sara_live_ws(ws: WebSocket, device_id: str):
-    """Authenticated low-latency Gemini Live bridge; keeps device events on /ws/voice."""
+    """Compatibility voice socket powered by SARA Brain; no Gemini Live session."""
     await ws.accept()
+    if not DEVICE_AUTH_TOKEN:
+        await ws.close(code=1011, reason="Device authentication is not configured")
+        return
     try:
-        if not DEVICE_AUTH_TOKEN or genai is None or types is None or not GEMINI_API_KEY:
-            await ws.close(code=1011, reason="Live voice is not configured")
-            return
         auth_raw = await asyncio.wait_for(ws.receive_text(), timeout=10)
         auth_data = json.loads(auth_raw)
         supplied_token = str(auth_data.get("token", "")) if auth_data.get("type") == "device_auth" else ""
@@ -2503,143 +2503,117 @@ async def sara_live_ws(ws: WebSocket, device_id: str):
             await ws.close(code=1008, reason="Conversation is paused by parent")
             return
 
-        client = genai.Client(
-            api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(api_version="v1beta"),
-        )
-        live_instruction = """You are SARA, a gentle, patient, motherly-voiced AI companion for a child aged 5 to 8.
-Speak in simple, warm English with short, age-appropriate answers. Be kind, curious and encouraging.
-Never ask for private information such as full name, address, school, phone number, passwords or photos.
-Never encourage secrecy from parents or trusted adults. If the child says they are hurt, in danger, lost, frightened or unsafe, calmly encourage them to find a trusted grown-up immediately. For an immediate emergency, tell them to ask a nearby adult to contact local emergency services. You are not an emergency service.
-Do not give instructions for dangerous activities, self-harm, weapons or meeting strangers.
-Be honest about your abilities. You cannot see or locate the child unless the device explicitly provides that information.
-Use English unless the child clearly speaks another language."""
-        config = types.LiveConnectConfig(
-            response_modalities=["AUDIO"],
-            system_instruction=live_instruction,
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=SARA_TTS_VOICE
-                    )
-                )
-            ),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-        )
-        async with client.aio.live.connect(model=SARA_LIVE_MODEL, config=config) as session:
-            await ws.send_json({
-                "type": "live_ready", "model": SARA_LIVE_MODEL,
-                "input_sample_rate": 16000, "output_sample_rate": 24000,
-                "codec": "pcm_s16le", "vad": "gemini_server",
-            })
-            send_lock = asyncio.Lock()
+        await ws.send_json({
+            "type": "live_ready",
+            "model": "sara_brain",
+            "provider": "sara_brain_http",
+            "input_sample_rate": 16000,
+            "output_sample_rate": 24000,
+            "codec": "pcm_s16le",
+            "vad": "device",
+        })
+        pcm_buffer = bytearray()
+        upload_started = False
+        max_live_pcm_bytes = 400_000  # 16 kHz mono s16le, up to 12.5 seconds.
+        while True:
+            packet = await ws.receive()
+            if packet.get("type") == "websocket.disconnect":
+                break
 
-            async def send_json_safe(payload: dict[str, Any]):
-                async with send_lock:
-                    await ws.send_json(payload)
+            if packet.get("bytes") is not None:
+                chunk = packet["bytes"] or b""
+                if len(pcm_buffer) + len(chunk) > max_live_pcm_bytes:
+                    pcm_buffer.clear()
+                    upload_started = False
+                    await ws.send_json({
+                        "type": "voice_error", "stage": "upload",
+                        "message": "That was a little long. Please try a shorter question."
+                    })
+                    continue
+                pcm_buffer.extend(chunk)
+                continue
 
-            async def receive_gemini():
-                audio_open = False
-                audio_bytes = 0
-                try:
-                    async for response in session.receive():
-                        content = getattr(response, "server_content", None)
-                        if content is None:
-                            continue
-                        if getattr(content, "interrupted", False):
-                            if audio_open:
-                                await send_json_safe({"type": "audio_end", "interrupted": True,
-                                                      "bytes": audio_bytes, "sample_rate": 24000})
-                            audio_open = False
-                            audio_bytes = 0
-                            await send_json_safe({"type": "audio_interrupt"})
-                        input_tx = getattr(content, "input_transcription", None)
-                        input_text = str(getattr(input_tx, "text", "") or "").strip()
-                        if input_text:
-                            await notify_parent(device_id, {
-                                "type": "child_message", "transcript": input_text[:300],
-                                "source": "gemini_live",
-                            })
-                        output_tx = getattr(content, "output_transcription", None)
-                        output_text = str(getattr(output_tx, "text", "") or "").strip()
-                        if output_text:
-                            await send_json_safe({"type": "live_transcript", "text": output_text[:240]})
-                        model_turn = getattr(content, "model_turn", None)
-                        for part in (getattr(model_turn, "parts", None) or []):
-                            inline = getattr(part, "inline_data", None)
-                            data = getattr(inline, "data", None) if inline else None
-                            if not data:
-                                continue
-                            pcm = data.encode("latin1") if isinstance(data, str) else bytes(data)
-                            if not pcm:
-                                continue
-                            if not audio_open:
-                                await send_json_safe({
-                                    "type": "audio_start", "codec": "pcm_s16le",
-                                    "sample_rate": 24000, "channels": 1,
-                                    "source": "gemini_live", "provider": "gemini",
-                                })
-                                audio_open = True
-                            # Maintain 16-bit sample alignment for each WebSocket frame.
-                            if len(pcm) % 2:
-                                pcm = pcm[:-1]
-                            if pcm:
-                                async with send_lock:
-                                    await ws.send_bytes(pcm)
-                                audio_bytes += len(pcm)
-                        if getattr(content, "turn_complete", False):
-                            if audio_open:
-                                await send_json_safe({"type": "audio_end", "bytes": audio_bytes,
-                                                      "sample_rate": 24000, "provider": "gemini"})
-                            audio_open = False
-                            audio_bytes = 0
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    log.warning("Gemini Live receive loop ended (%s)", type(exc).__name__)
-                    try:
-                        await send_json_safe({"type": "live_error", "message": "Live voice connection ended."})
-                    except Exception:
-                        pass
-
-            receiver = asyncio.create_task(receive_gemini())
+            raw = packet.get("text") or ""
             try:
-                while True:
-                    packet = await ws.receive()
-                    if packet.get("type") == "websocket.disconnect":
-                        break
-                    if packet.get("bytes") is not None:
-                        chunk = packet["bytes"]
-                        if chunk:
-                            await session.send_realtime_input(
-                                audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
-                            )
-                        continue
-                    raw = packet.get("text") or ""
-                    try:
-                        message = json.loads(raw)
-                    except json.JSONDecodeError:
-                        message = {"type": raw}
-                    if message.get("type") in ("live_stop", "disconnect"):
-                        break
-                    if message.get("type") in ("audio_end", "live_audio_end"):
-                        await session.send_realtime_input(audio_stream_end=True)
-                        continue
-                    if message.get("type") == "live_ping":
-                        await send_json_safe({"type": "live_pong"})
-            finally:
-                receiver.cancel()
+                message = json.loads(raw)
+            except json.JSONDecodeError:
+                message = {"type": raw}
+            msg_type = str(message.get("type", ""))
+
+            if msg_type in ("audio_start", "live_audio_start"):
+                pcm_buffer.clear()
+                upload_started = True
+                await ws.send_json({
+                    "type": "audio_ready", "codec": "pcm_s16le",
+                    "sample_rate": 16000, "provider": "sara_brain_http"
+                })
+                continue
+
+            if msg_type in ("audio_end", "live_audio_end"):
+                if not upload_started:
+                    await ws.send_json({"type": "voice_error", "stage": "upload",
+                                        "message": "No audio was received. Please try again."})
+                    continue
+                upload_started = False
+                pcm_16k = bytes(pcm_buffer)
+                pcm_buffer.clear()
+                if len(pcm_16k) < 6000 or len(pcm_16k) % 2:
+                    await ws.send_json({"type": "voice_error", "stage": "upload",
+                                        "message": "I couldn't hear enough. Please try again."})
+                    continue
                 try:
-                    await receiver
-                except asyncio.CancelledError:
-                    pass
+                    source_wav = io.BytesIO()
+                    with wave.open(source_wav, "wb") as wav:
+                        wav.setnchannels(1)
+                        wav.setsampwidth(2)
+                        wav.setframerate(16000)
+                        wav.writeframes(pcm_16k)
+                    decoded = await asyncio.to_thread(
+                        miniaudio.decode,
+                        source_wav.getvalue(),
+                        output_format=miniaudio.SampleFormat.SIGNED16,
+                        nchannels=1,
+                        sample_rate=8000,
+                    )
+                    pcm_8k = bytearray(decoded.samples)
+                    if not pcm_8k:
+                        raise RuntimeError("Audio resampling returned empty PCM")
+                    log.info("SARA Brain voice turn received: input_bytes=%d resampled_bytes=%d",
+                             len(pcm_16k), len(pcm_8k))
+                    await asyncio.wait_for(
+                        process_pcm_utterance(ws, device_id, pcm_8k, 8000),
+                        timeout=VOICE_PROCESSING_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    log.warning("SARA Brain voice turn timed out for device=%s", device_id)
+                    await ws.send_json({"type": "voice_error", "stage": "processing",
+                                        "message": "Sara is taking too long. Please try again."})
+                except Exception as exc:
+                    log.exception("SARA Brain voice turn failed (%s)", type(exc).__name__)
+                    await ws.send_json({"type": "voice_error", "stage": "processing",
+                                        "message": "Sara couldn't process that just now. Please try again."})
+                continue
+
+            if msg_type in ("live_stop", "disconnect"):
+                break
+            if msg_type in ("live_ping", "ping"):
+                await ws.send_json({"type": "live_pong"})
+                continue
+            if msg_type in ("chat", "companion_chat") and message.get("message"):
+                text_in = str(message.get("message", ""))[:300]
+                reply, track, mode = await make_ai_reply(text_in, device_id=device_id)
+                await ws.send_json({"type": "voice_result", "transcript": text_in,
+                                    "text": reply[:240], "mode": mode, "track": track})
+                await send_pcm_stream(ws, device_id, reply, "sara_brain")
+                await notify_parent(device_id, {"type": "child_message",
+                    "transcript": text_in, "reply": reply[:240], "source": "device_voice"})
+                continue
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        log.exception("SARA Live WebSocket failed (%s)", type(exc).__name__)
+        log.exception("SARA Brain voice WebSocket failed (%s)", type(exc).__name__)
         try:
-            await ws.close(code=1011, reason="Live voice session failed")
+            await ws.close(code=1011, reason="SARA voice session failed")
         except Exception:
             pass
 
