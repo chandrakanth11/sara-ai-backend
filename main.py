@@ -58,6 +58,9 @@ KOKORO_TTS_VOICE = os.getenv("KOKORO_TTS_VOICE", "af_heart").strip()
 # Keep headroom while enforcing the same cap at receive and validation stages.
 MAX_VOICE_PCM_BYTES = 200_000
 MAX_VOICE_WAV_BYTES = MAX_VOICE_PCM_BYTES + 44
+# Keep the socket persistent while idle; apply this timeout only after audio_start.
+VOICE_UPLOAD_IDLE_TIMEOUT_SECONDS = 20
+VOICE_PROCESSING_TIMEOUT_SECONDS = 60
 TIMEZONE = ZoneInfo(os.getenv("SARA_TIMEZONE", "Asia/Kolkata"))
 DB_PATH = os.getenv("SARA_DB_PATH", "sara_data.db")
 PARENT_DASHBOARD_TOKEN = os.getenv("PARENT_DASHBOARD_TOKEN", "").strip()
@@ -2630,7 +2633,26 @@ async def device_ws(ws: WebSocket, device_id: str):
             "text": "Sara AI connected", "track": 0,
         })
         while True:
-            packet = await ws.receive()
+            try:
+                if pcm_upload_started_at is None:
+                    packet = await ws.receive()
+                else:
+                    packet = await asyncio.wait_for(
+                        ws.receive(), timeout=VOICE_UPLOAD_IDLE_TIMEOUT_SECONDS
+                    )
+            except asyncio.TimeoutError:
+                log.warning("Voice upload idle timeout: device=%s bytes_received=%d timeout_seconds=%d",
+                            device_id, len(pcm_buffer), VOICE_UPLOAD_IDLE_TIMEOUT_SECONDS)
+                pcm_buffer.clear()
+                pcm_overflow = False
+                pcm_upload_started_at = None
+                await ws.send_json({
+                    "type": "voice_error",
+                    "stage": "upload",
+                    "message": "Voice upload timed out. Please try again."
+                })
+                continue
+
             if packet.get("type") == "websocket.disconnect":
                 break
             if packet.get("bytes") is not None:
@@ -2672,7 +2694,19 @@ async def device_ws(ws: WebSocket, device_id: str):
                                  if pcm_upload_started_at is not None else 0.0)
                     log.info("Voice upload completed: bytes=%d sample_rate=%d upload_elapsed_ms=%.0f",
                              len(pcm_buffer), pcm_sample_rate, upload_ms)
-                    await process_pcm_utterance(ws, device_id, pcm_buffer, pcm_sample_rate)
+                    try:
+                        await asyncio.wait_for(
+                            process_pcm_utterance(ws, device_id, pcm_buffer, pcm_sample_rate),
+                            timeout=VOICE_PROCESSING_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        log.error("Voice processing timeout: device=%s timeout_seconds=%d",
+                                  device_id, VOICE_PROCESSING_TIMEOUT_SECONDS)
+                        await ws.send_json({
+                            "type": "voice_error",
+                            "stage": "processing",
+                            "message": "Sara is taking too long to respond. Please try again."
+                        })
                 pcm_buffer.clear()
                 pcm_overflow = False
                 pcm_upload_started_at = None
