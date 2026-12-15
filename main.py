@@ -12,6 +12,11 @@ import base64
 import uuid
 import re
 import struct
+import threading
+import tempfile
+import zipfile
+import urllib.request
+from pathlib import Path
 import httpx
 import edge_tts
 import miniaudio
@@ -93,6 +98,70 @@ wake_sessions: dict[str, float] = {}
 child_conversations: dict[str, dict[str, Any]] = {}
 CHILD_CONTEXT_TURNS = 6
 CHILD_CONTEXT_TTL_SECONDS = 600
+
+# SARA-owned voice recognition: lightweight Vosk Indian-English model.
+# Model weights are downloaded once to the ephemeral Render filesystem and cached.
+SARA_VOSK_MODEL_URL = os.getenv(
+    "SARA_VOSK_MODEL_URL",
+    "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip",
+).strip()
+SARA_VOSK_MODEL_PATH = os.getenv("SARA_VOSK_MODEL_PATH", "/tmp/sara-vosk-model").strip()
+_sara_vosk_model = None
+_sara_vosk_lock = threading.Lock()
+
+
+def _load_sara_vosk_model():
+    global _sara_vosk_model
+    if _sara_vosk_model is not None:
+        return _sara_vosk_model
+    with _sara_vosk_lock:
+        if _sara_vosk_model is not None:
+            return _sara_vosk_model
+        from vosk import Model
+        configured = Path(SARA_VOSK_MODEL_PATH)
+        if (configured / "am").exists():
+            model_dir = configured
+        else:
+            cache_root = Path("/tmp/sara-vosk-cache")
+            cache_root.mkdir(parents=True, exist_ok=True)
+            zip_path = cache_root / "vosk-small-en-in.zip"
+            extract_root = cache_root / "extracted"
+            if not (extract_root.exists() and any(extract_root.glob("vosk-model-small-en-in-*"))):
+                log.info("SARA Vosk model download started")
+                urllib.request.urlretrieve(SARA_VOSK_MODEL_URL, zip_path)
+                extract_root.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(zip_path) as archive:
+                    root = extract_root.resolve()
+                    for member in archive.infolist():
+                        target = (extract_root / member.filename).resolve()
+                        if root not in target.parents and target != root:
+                            raise RuntimeError("Unsafe path in SARA Vosk model archive")
+                    archive.extractall(extract_root)
+            candidates = list(extract_root.glob("vosk-model-small-en-in-*"))
+            if not candidates:
+                raise RuntimeError("SARA Vosk model archive did not contain the expected model")
+            model_dir = candidates[0]
+        _sara_vosk_model = Model(str(model_dir))
+        log.info("SARA Vosk Indian-English model loaded")
+        return _sara_vosk_model
+
+
+def _sara_vosk_transcribe(wav_bytes: bytes) -> str:
+    from vosk import KaldiRecognizer
+    decoded = miniaudio.decode(
+        wav_bytes,
+        output_format=miniaudio.SampleFormat.SIGNED16,
+        nchannels=1,
+        sample_rate=16000,
+    )
+    pcm = decoded.samples
+    if not pcm:
+        return ""
+    recognizer = KaldiRecognizer(_load_sara_vosk_model(), 16000)
+    recognizer.SetWords(False)
+    recognizer.AcceptWaveform(pcm)
+    result = json.loads(recognizer.FinalResult() or "{}")
+    return " ".join(str(result.get("text", "")).split())[:300]
 client_lock = asyncio.Lock()
 scheduler_task = None
 notification_task = None
@@ -638,23 +707,6 @@ Child's request: {question[:240]}"""
                 return reply, TRACKS["study"], "sara_brain_learning"
         except Exception as exc:
             log.warning("SARA Brain learning failed; trying configured provider (%s)", type(exc).__name__)
-    if GEMINI_API_KEY and genai is not None:
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY)
-            result = await gemini_generate_content_with_retry(
-                client, stage="learning_reply", model=GEMINI_MODEL, contents=prompt
-            )
-            reply = " ".join((result.text or "").split())[:240]
-            if reply:
-                return reply, TRACKS["study"], "gemini_learning"
-        except Exception as exc:
-            log.warning("Gemini learning failed; trying secondary provider (%s)", type(exc).__name__)
-    if OPENAI_API_KEY:
-        try:
-            reply = await openai_chat_text(prompt, stage="learning_reply", max_tokens=120)
-            return reply[:240], TRACKS["study"], "openai_learning_fallback"
-        except Exception as exc:
-            log.warning("OpenAI learning fallback failed: %s", type(exc).__name__)
     return fallback, TRACKS["study"], "offline_fallback"
 
 def offline_command_reply(command: str):
@@ -767,29 +819,6 @@ Child's latest message: {message[:500]}"""
                 return reply, track, "sara_brain"
         except Exception as exc:
             log.warning("SARA Brain chat failed; trying configured provider (%s)", type(exc).__name__)
-    if GEMINI_API_KEY and genai is not None:
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY)
-            result = await gemini_generate_content_with_retry(
-                client, stage="child_reply", model=GEMINI_MODEL,
-                max_attempts=2, initial_delay=0.25, contents=prompt
-            )
-            reply, track = parse_ai_json(result.text, fallback_text, fallback_track)
-            if reply:
-                if device_id:
-                    remember_child_turn(device_id, message, reply)
-                return reply, track, "gemini"
-        except Exception as exc:
-            log.warning("Gemini text request failed; trying secondary provider (%s)", type(exc).__name__)
-    if OPENAI_API_KEY:
-        try:
-            raw = await openai_chat_text(prompt, stage="child_reply", max_tokens=140)
-            reply, track = parse_ai_json(raw, fallback_text, fallback_track)
-            if device_id:
-                remember_child_turn(device_id, message, reply)
-            return reply, track, "openai_fallback"
-        except Exception as exc:
-            log.warning("OpenAI child reply fallback failed: %s", type(exc).__name__)
     if device_id:
         remember_child_turn(device_id, message, fallback_text)
     return fallback_text, fallback_track, "offline_fallback"
@@ -889,77 +918,27 @@ async def generate_sara_speech(text: str) -> bytes:
     return wav_bytes
 
 async def understand_audio(wav_bytes: bytes):
-    """Understand one validated child utterance with Gemini primary and OpenAI STT fallback."""
+    """Transcribe one validated utterance locally with SARA's open Indian-English ASR."""
     fallback_text = "I couldn't hear that clearly. Please try saying it again."
     if len(wav_bytes) < 1000 or len(wav_bytes) > MAX_VOICE_WAV_BYTES:
-        log.warning("Voice WAV rejected: bytes=%d allowed=1000..%d",
-                    len(wav_bytes), MAX_VOICE_WAV_BYTES)
+        log.warning("Voice WAV rejected: bytes=%d", len(wav_bytes))
         return "", fallback_text, TRACKS["retry"], "invalid_audio"
     try:
         with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
             channels, sample_width = wav.getnchannels(), wav.getsampwidth()
             sample_rate, frame_count = wav.getframerate(), wav.getnframes()
-            if channels != 1 or sample_width != 2:
-                log.warning("Voice WAV format rejected: channels=%d sample_width=%d", channels, sample_width)
+            if channels != 1 or sample_width != 2 or sample_rate != 8000 or frame_count < 3000:
                 return "", fallback_text, TRACKS["retry"], "invalid_wav"
-            if sample_rate != 8000:
-                log.warning("Voice WAV sample rate rejected: %d", sample_rate)
-                return "", fallback_text, TRACKS["retry"], "unsupported_rate"
-            if frame_count < 3000:
-                log.warning("Voice WAV too short: frames=%d duration_ms=%.1f",
-                            frame_count, frame_count * 1000 / sample_rate)
-                return "", fallback_text, TRACKS["retry"], "audio_too_short"
-            log.info("Voice understanding request: wav_bytes=%d duration_ms=%.0f sample_rate=%d",
-                     len(wav_bytes), frame_count * 1000 / sample_rate, sample_rate)
-    except (wave.Error, EOFError) as exc:
-        log.warning("Voice WAV could not be decoded: %s", type(exc).__name__)
-        return "", fallback_text, TRACKS["retry"], "invalid_wav"
-
-    prompt = """Listen to this short recording from a child.
-First identify the spoken words, then respond as Sara, a gentle routine companion for children aged 5 to 8.
-Use simple, warm English. Keep the reply under 20 words.
-Never ask for private information. If the child sounds unsafe or asks for help, advise them to find a trusted adult immediately.
-Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
-5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
-Return ONLY JSON in this exact shape:
-{"transcript":"what the child said","reply":"Sara's short answer","track":7}
-If speech is unclear, transcript should be "" and use track 8."""
-    if sara_brain_transcribe is not None and os.getenv("SARA_BRAIN_URL", "").strip():
-        try:
-            transcript = await sara_brain_transcribe(wav_bytes)
-            return transcript, fallback_text, TRACKS["retry"], "sara_brain_whisper"
-        except Exception as exc:
-            log.warning("SARA Brain Whisper failed; trying configured provider (%s)", type(exc).__name__)
-    if GEMINI_API_KEY and genai is not None and types is not None:
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY)
-            audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
-            result = await gemini_generate_content_with_retry(
-                client, stage="audio_understanding", model=GEMINI_MODEL,
-                max_attempts=2, initial_delay=0.25,
-                contents=[prompt, audio_part],
-            )
-            raw = (result.text or "").strip()
-            if raw.startswith("```"):
-                raw = raw.replace("```json", "").replace("```", "").strip()
-            data = json.loads(raw)
-            transcript = str(data.get("transcript", ""))[:300]
-            reply = str(data.get("reply", fallback_text))[:240]
-            track = int(data.get("track", TRACKS["retry"]))
-            if track not in set(range(1, 9)) | {32}:
-                track = TRACKS["retry"]
-            if transcript:
-                return transcript, reply or fallback_text, track, "gemini_audio"
-            log.warning("Gemini audio understanding returned no transcript; trying secondary STT")
-        except Exception as exc:
-            log.warning("Gemini audio understanding failed; trying secondary STT (%s)", type(exc).__name__)
-    if OPENAI_API_KEY:
-        try:
-            transcript = await openai_transcribe_audio(wav_bytes)
-            return transcript, fallback_text, TRACKS["retry"], "openai_transcription_fallback"
-        except Exception as exc:
-            log.warning("OpenAI transcription fallback failed: %s", type(exc).__name__)
-    return "", fallback_text, TRACKS["retry"], "all_voice_providers_failed"
+        started = asyncio.get_running_loop().time()
+        transcript = await asyncio.to_thread(_sara_vosk_transcribe, wav_bytes)
+        log.info("SARA local STT completed: chars=%d elapsed_ms=%.0f",
+                 len(transcript), (asyncio.get_running_loop().time() - started) * 1000)
+        if transcript:
+            return transcript, fallback_text, TRACKS["retry"], "sara_vosk"
+        return "", fallback_text, TRACKS["retry"], "sara_vosk_no_speech"
+    except Exception as exc:
+        log.exception("SARA local STT failed (%s)", type(exc).__name__)
+        return "", fallback_text, TRACKS["retry"], "sara_vosk_unavailable"
 
 async def handle_child_transcript(device_id: str, transcript: str):
     """Route an intentional child utterance to chat, learning, or a voluntary mood check-in."""
@@ -2486,11 +2465,11 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
 
 @app.websocket("/ws/live/{device_id}")
 async def sara_live_ws(ws: WebSocket, device_id: str):
-    """Authenticated low-latency Gemini Live bridge; keeps device events on /ws/voice."""
+    """Compatibility endpoint: turn-based SARA Brain voice; no Gemini Live connection."""
     await ws.accept()
     try:
-        if not DEVICE_AUTH_TOKEN or genai is None or types is None or not GEMINI_API_KEY:
-            await ws.close(code=1011, reason="Live voice is not configured")
+        if not DEVICE_AUTH_TOKEN:
+            await ws.close(code=1011, reason="Device authentication is not configured")
             return
         auth_raw = await asyncio.wait_for(ws.receive_text(), timeout=10)
         auth_data = json.loads(auth_raw)
@@ -2503,143 +2482,78 @@ async def sara_live_ws(ws: WebSocket, device_id: str):
             await ws.close(code=1008, reason="Conversation is paused by parent")
             return
 
-        client = genai.Client(
-            api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(api_version="v1beta"),
-        )
-        live_instruction = """You are SARA, a gentle, patient, motherly-voiced AI companion for a child aged 5 to 8.
-Speak in simple, warm English with short, age-appropriate answers. Be kind, curious and encouraging.
-Never ask for private information such as full name, address, school, phone number, passwords or photos.
-Never encourage secrecy from parents or trusted adults. If the child says they are hurt, in danger, lost, frightened or unsafe, calmly encourage them to find a trusted grown-up immediately. For an immediate emergency, tell them to ask a nearby adult to contact local emergency services. You are not an emergency service.
-Do not give instructions for dangerous activities, self-harm, weapons or meeting strangers.
-Be honest about your abilities. You cannot see or locate the child unless the device explicitly provides that information.
-Use English unless the child clearly speaks another language."""
-        config = types.LiveConnectConfig(
-            response_modalities=["AUDIO"],
-            system_instruction=live_instruction,
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=SARA_TTS_VOICE
-                    )
-                )
-            ),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-        )
-        async with client.aio.live.connect(model=SARA_LIVE_MODEL, config=config) as session:
-            await ws.send_json({
-                "type": "live_ready", "model": SARA_LIVE_MODEL,
-                "input_sample_rate": 16000, "output_sample_rate": 24000,
-                "codec": "pcm_s16le", "vad": "gemini_server",
-            })
-            send_lock = asyncio.Lock()
-
-            async def send_json_safe(payload: dict[str, Any]):
-                async with send_lock:
-                    await ws.send_json(payload)
-
-            async def receive_gemini():
-                audio_open = False
-                audio_bytes = 0
-                try:
-                    async for response in session.receive():
-                        content = getattr(response, "server_content", None)
-                        if content is None:
-                            continue
-                        if getattr(content, "interrupted", False):
-                            if audio_open:
-                                await send_json_safe({"type": "audio_end", "interrupted": True,
-                                                      "bytes": audio_bytes, "sample_rate": 24000})
-                            audio_open = False
-                            audio_bytes = 0
-                            await send_json_safe({"type": "audio_interrupt"})
-                        input_tx = getattr(content, "input_transcription", None)
-                        input_text = str(getattr(input_tx, "text", "") or "").strip()
-                        if input_text:
-                            await notify_parent(device_id, {
-                                "type": "child_message", "transcript": input_text[:300],
-                                "source": "gemini_live",
-                            })
-                        output_tx = getattr(content, "output_transcription", None)
-                        output_text = str(getattr(output_tx, "text", "") or "").strip()
-                        if output_text:
-                            await send_json_safe({"type": "live_transcript", "text": output_text[:240]})
-                        model_turn = getattr(content, "model_turn", None)
-                        for part in (getattr(model_turn, "parts", None) or []):
-                            inline = getattr(part, "inline_data", None)
-                            data = getattr(inline, "data", None) if inline else None
-                            if not data:
-                                continue
-                            pcm = data.encode("latin1") if isinstance(data, str) else bytes(data)
-                            if not pcm:
-                                continue
-                            if not audio_open:
-                                await send_json_safe({
-                                    "type": "audio_start", "codec": "pcm_s16le",
-                                    "sample_rate": 24000, "channels": 1,
-                                    "source": "gemini_live", "provider": "gemini",
-                                })
-                                audio_open = True
-                            # Maintain 16-bit sample alignment for each WebSocket frame.
-                            if len(pcm) % 2:
-                                pcm = pcm[:-1]
-                            if pcm:
-                                async with send_lock:
-                                    await ws.send_bytes(pcm)
-                                audio_bytes += len(pcm)
-                        if getattr(content, "turn_complete", False):
-                            if audio_open:
-                                await send_json_safe({"type": "audio_end", "bytes": audio_bytes,
-                                                      "sample_rate": 24000, "provider": "gemini"})
-                            audio_open = False
-                            audio_bytes = 0
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    log.warning("Gemini Live receive loop ended (%s)", type(exc).__name__)
-                    try:
-                        await send_json_safe({"type": "live_error", "message": "Live voice connection ended."})
-                    except Exception:
-                        pass
-
-            receiver = asyncio.create_task(receive_gemini())
+        await ws.send_json({
+            "type": "live_ready",
+            "model": "sara-brain-vosk-turn-based",
+            "input_sample_rate": 16000,
+            "output_sample_rate": 24000,
+            "codec": "pcm_s16le",
+            "vad": "device",
+        })
+        audio = bytearray()
+        sample_rate = 16000
+        audio_active = False
+        while True:
+            packet = await ws.receive()
+            if packet.get("type") == "websocket.disconnect":
+                break
+            if packet.get("bytes") is not None:
+                chunk = packet["bytes"] or b""
+                if audio_active and chunk:
+                    if len(audio) + len(chunk) > 400_000:
+                        audio.clear()
+                        audio_active = False
+                        await ws.send_json({"type": "voice_error", "message": "That recording was too long. Please try again."})
+                    else:
+                        audio.extend(chunk)
+                continue
+            raw = packet.get("text") or ""
             try:
-                while True:
-                    packet = await ws.receive()
-                    if packet.get("type") == "websocket.disconnect":
-                        break
-                    if packet.get("bytes") is not None:
-                        chunk = packet["bytes"]
-                        if chunk:
-                            await session.send_realtime_input(
-                                audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
-                            )
-                        continue
-                    raw = packet.get("text") or ""
-                    try:
-                        message = json.loads(raw)
-                    except json.JSONDecodeError:
-                        message = {"type": raw}
-                    if message.get("type") in ("live_stop", "disconnect"):
-                        break
-                    if message.get("type") in ("audio_end", "live_audio_end"):
-                        await session.send_realtime_input(audio_stream_end=True)
-                        continue
-                    if message.get("type") == "live_ping":
-                        await send_json_safe({"type": "live_pong"})
-            finally:
-                receiver.cancel()
-                try:
-                    await receiver
-                except asyncio.CancelledError:
-                    pass
+                message = json.loads(raw)
+            except json.JSONDecodeError:
+                message = {"type": raw}
+            kind = message.get("type", "")
+            if kind in ("live_stop", "disconnect"):
+                break
+            if kind == "live_ping":
+                await ws.send_json({"type": "live_pong"})
+                continue
+            if kind in ("audio_start", "live_audio_start"):
+                audio.clear()
+                sample_rate = int(message.get("sample_rate", 16000) or 16000)
+                audio_active = sample_rate in (8000, 16000)
+                if not audio_active:
+                    await ws.send_json({"type": "voice_error", "message": "Unsupported microphone sample rate."})
+                continue
+            if kind in ("audio_end", "live_audio_end") and audio_active:
+                audio_active = False
+                if len(audio) < 6000:
+                    await ws.send_json({"type": "voice_error", "message": "I couldn't hear enough speech. Please try again."})
+                    audio.clear()
+                    continue
+                pcm = bytes(audio)
+                audio.clear()
+                if sample_rate == 16000:
+                    raw_wav = io.BytesIO()
+                    with wave.open(raw_wav, "wb") as wav:
+                        wav.setnchannels(1)
+                        wav.setsampwidth(2)
+                        wav.setframerate(16000)
+                        wav.writeframes(pcm)
+                    decoded = await asyncio.to_thread(
+                        miniaudio.decode, raw_wav.getvalue(),
+                        output_format=miniaudio.SampleFormat.SIGNED16,
+                        nchannels=1, sample_rate=8000,
+                    )
+                    pcm = decoded.samples
+                await process_pcm_utterance(ws, device_id, bytearray(pcm), 8000)
+                await ws.send_json({"type": "live_turn_complete", "provider": "sara_brain"})
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        log.exception("SARA Live WebSocket failed (%s)", type(exc).__name__)
+        log.exception("SARA owned voice bridge failed (%s)", type(exc).__name__)
         try:
-            await ws.close(code=1011, reason="Live voice session failed")
+            await ws.close(code=1011, reason="SARA voice session failed")
         except Exception:
             pass
 
