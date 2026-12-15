@@ -1,13 +1,17 @@
-"""HTTP client for the optional free SARA AI inference Space.
+"""HTTP client for the existing public Gradio SARA AI Brain Space.
 
-The Render app remains functional when SARA_BRAIN_URL is unset or the Space sleeps.
-No child audio or transcript is logged by this module.
+The Space exposes ChatInterface(api_name="sara_reply"), not OpenAI-compatible
+/v1 endpoints. Render calls the Gradio queue API and reads its SSE completion.
+The Render app remains functional when the Space sleeps or is unavailable.
 """
+import json
 import os
+
 import httpx
 
 SARA_BRAIN_URL = os.getenv("SARA_BRAIN_URL", "").strip().rstrip("/")
 SARA_BRAIN_API_KEY = os.getenv("SARA_BRAIN_API_KEY", "").strip()
+SARA_BRAIN_API_NAME = os.getenv("SARA_BRAIN_API_NAME", "sara_reply").strip().strip("/")
 
 
 def _headers():
@@ -18,47 +22,52 @@ def _headers():
 
 
 async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
+    """Call Gradio ChatInterface using its queued API and parse the final SSE event."""
     if not SARA_BRAIN_URL:
         raise RuntimeError("SARA_BRAIN_URL is not configured")
-    payload = {
-        "model": "sara-brain",
-        "messages": [{"role": "user", "content": str(prompt)[:5000]}],
-        "max_tokens": max(24, min(int(max_tokens), 180)),
-        "temperature": 0.35,
-    }
-    timeout = httpx.Timeout(90.0, connect=15.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(
-            SARA_BRAIN_URL + "/v1/chat/completions",
-            headers=_headers(),
+
+    # The Space's ChatInterface accepts (message, history). Render already
+    # supplies the conversation context inside prompt, so start with empty history.
+    payload = {"data": [str(prompt)[:5000], []]}
+    timeout = httpx.Timeout(120.0, connect=20.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        start = await client.post(
+            f"{SARA_BRAIN_URL}/gradio_api/call/{SARA_BRAIN_API_NAME}",
+            headers={**_headers(), "Content-Type": "application/json"},
             json=payload,
         )
-    response.raise_for_status()
-    data = response.json()
-    choices = data.get("choices") or []
-    message = (choices[0].get("message") or {}) if choices else {}
-    result = " ".join(str(message.get("content") or "").split())[:1000]
-    if not result:
+        start.raise_for_status()
+        event_id = str(start.json().get("event_id") or "").strip()
+        if not event_id:
+            raise RuntimeError("SARA Brain Gradio API did not return an event_id")
+
+        result = await client.get(
+            f"{SARA_BRAIN_URL}/gradio_api/call/{SARA_BRAIN_API_NAME}/{event_id}",
+            headers={**_headers(), "Accept": "text/event-stream"},
+        )
+        result.raise_for_status()
+
+    completed_data = None
+    for line in result.text.splitlines():
+        if not line.startswith("data:"):
+            continue
+        raw_data = line[5:].strip()
+        if not raw_data:
+            continue
+        try:
+            parsed = json.loads(raw_data)
+        except json.JSONDecodeError:
+            continue
+        completed_data = parsed
+
+    if not isinstance(completed_data, list) or not completed_data:
+        raise RuntimeError("SARA Brain Gradio API returned no completed output")
+    result_text = " ".join(str(completed_data[0] or "").split())[:1000]
+    if not result_text:
         raise RuntimeError("SARA Brain returned an empty response")
-    return result
+    return result_text
 
 
 async def sara_brain_transcribe(wav_bytes: bytes) -> str:
-    if not SARA_BRAIN_URL:
-        raise RuntimeError("SARA_BRAIN_URL is not configured")
-    headers = _headers()
-    files = {"file": ("sara-voice.wav", wav_bytes, "audio/wav")}
-    data = {"model": "sara-whisper", "language": "en"}
-    timeout = httpx.Timeout(90.0, connect=15.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(
-            SARA_BRAIN_URL + "/v1/audio/transcriptions",
-            headers=headers,
-            data=data,
-            files=files,
-        )
-    response.raise_for_status()
-    transcript = " ".join(str(response.json().get("text") or "").split())[:300]
-    if not transcript:
-        raise RuntimeError("SARA Whisper returned an empty transcript")
-    return transcript
+    """This Space currently exposes text chat only; let Render try its STT fallbacks."""
+    raise RuntimeError("SARA Brain Space has no audio transcription endpoint yet")
