@@ -17,7 +17,9 @@ SARA_BRAIN_API_NAME = os.getenv("SARA_BRAIN_API_NAME", "sara_reply").strip().str
 def _headers():
     headers = {"Accept": "application/json"}
     if SARA_BRAIN_API_KEY:
-        headers["Authorization"] = f"Bearer {SARA_BRAIN_API_KEY}"
+        # Hugging Face uses this header to attribute ZeroGPU calls to the
+        # authenticated caller's quota without exposing the token to the app.
+        headers["X-HF-Authorization"] = f"Bearer {SARA_BRAIN_API_KEY}"
     return headers
 
 
