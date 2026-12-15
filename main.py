@@ -48,7 +48,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 SARA_TTS_MODEL = os.getenv("SARA_TTS_MODEL", "gemini-3.8-flash-tts").strip()
 SARA_TTS_VOICE = os.getenv("SARA_TTS_VOICE", "Kore").strip()
-SARA_LIVE_MODEL = os.getenv("SARA_LIVE_MODEL", "gemini-live-2.5-flash-preview").strip()
+SARA_LIVE_MODEL = os.getenv("SARA_LIVE_MODEL", "gemini-3.8-live").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip()
 OPENAI_STT_MODEL = os.getenv("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe").strip()
@@ -2503,7 +2503,10 @@ async def sara_live_ws(ws: WebSocket, device_id: str):
             await ws.close(code=1008, reason="Conversation is paused by parent")
             return
 
-        client = genai.Client(api_key=GEMINI_API_KEY)
+        client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
         live_instruction = """You are SARA, a gentle, patient, motherly-voiced AI companion for a child aged 5 to 8.
 Speak in simple, warm English with short, age-appropriate answers. Be kind, curious and encouraging.
 Never ask for private information such as full name, address, school, phone number, passwords or photos.
