@@ -254,3 +254,21 @@ A MAX4466 is an analog microphone front end, not a wake-word recognition process
 - Gemini is the primary configured AI/TTS path when available; OpenAI is the configured secondary provider when its API key is present.
 - The parent voice room is an optional parent-side communication/monitoring interface. It is not the child's primary interface and is not required for the wearable to speak its scheduled reminders.
 - A Render deployment being live confirms that the server build is deployed; it does not prove the ESP32 microphone, speaker, wake-word detector, or physical routine playback has passed hardware testing.
+
+
+## Kokoro-82M speech generation (optional)
+
+The voice pipeline can use a separately hosted Kokoro-82M service through an OpenAI-compatible `/v1/audio/speech` endpoint. This keeps the large ONNX/PyTorch model out of the free Render web service. Kokoro is attempted first when configured; if the service is unavailable or returns invalid audio, the backend automatically falls back to the existing Microsoft Edge TTS voice. The ESP32 output contract remains 24 kHz, mono, signed 16-bit PCM over WebSocket.
+
+Set these Render environment variables:
+
+| Variable | Example | Purpose |
+| --- | --- | --- |
+| `KOKORO_TTS_URL` | `https://YOUR-KOKORO-HOST/v1/audio/speech` | Full OpenAI-compatible speech endpoint; leave blank to keep Edge TTS |
+| `KOKORO_TTS_API_KEY` | service secret | Optional bearer token, if your hosted service requires it |
+| `KOKORO_TTS_MODEL` | `kokoro` | Model identifier accepted by the hosted service |
+| `KOKORO_TTS_VOICE` | `af_heart` | Kokoro voice identifier; try `af_bella` as another female voice |
+
+The endpoint must accept JSON fields `model`, `voice`, `input`, and `response_format=wav`, and return WAV audio. The backend validates WAV output and resamples it to 24 kHz mono signed 16-bit before streaming. A generic Hugging Face Space URL is not sufficient: use the actual compatible inference endpoint URL. Kokoro model hosting is a separate service and may require CPU/RAM resources; it is not running inside the ESP32 or automatically hosted by Render.
+
+Kokoro's standard voice set does not provide a dedicated Indian-English voice. If the preferred voice accent is more important than the open model, keep the existing `en-IN-KavyaNeural` Edge fallback.
