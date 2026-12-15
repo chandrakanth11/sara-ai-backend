@@ -5,3 +5,4 @@ httpx
 psycopg[binary]>=3.2,<4
 edge-tts
 miniaudio
+vosk>=0.3.45
