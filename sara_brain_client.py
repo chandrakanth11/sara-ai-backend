@@ -48,7 +48,11 @@ async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
         result.raise_for_status()
 
     completed_data = None
+    current_event = ""
     for line in result.text.splitlines():
+        if line.startswith("event:"):
+            current_event = line[6:].strip()
+            continue
         if not line.startswith("data:"):
             continue
         raw_data = line[5:].strip()
@@ -58,7 +62,10 @@ async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
             parsed = json.loads(raw_data)
         except json.JSONDecodeError:
             continue
-        completed_data = parsed
+        if current_event == "error":
+            raise RuntimeError("SARA Brain Gradio inference failed")
+        if current_event == "complete":
+            completed_data = parsed
 
     if not isinstance(completed_data, list) or not completed_data:
         raise RuntimeError("SARA Brain Gradio API returned no completed output")
