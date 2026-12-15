@@ -53,11 +53,14 @@ KOKORO_TTS_URL = os.getenv("KOKORO_TTS_URL", "").strip()
 KOKORO_TTS_API_KEY = os.getenv("KOKORO_TTS_API_KEY", "").strip()
 KOKORO_TTS_MODEL = os.getenv("KOKORO_TTS_MODEL", "kokoro").strip()
 KOKORO_TTS_VOICE = os.getenv("KOKORO_TTS_VOICE", "af_heart").strip()
-# ESP32 VAD can send up to 9 seconds of 8 kHz, mono, signed 16-bit PCM.
-# 8,000 samples/sec * 2 bytes/sample * 9 sec = 144,000 bytes.
-# Keep a little headroom while enforcing the same cap at every receive/validation stage.
-MAX_VOICE_PCM_BYTES = 150_000
+# ESP32 VAD can send up to 12 seconds of 8 kHz, mono, signed 16-bit PCM.
+# 8,000 samples/sec * 2 bytes/sample * 12 sec = 192,000 bytes.
+# Keep headroom while enforcing the same cap at receive and validation stages.
+MAX_VOICE_PCM_BYTES = 200_000
 MAX_VOICE_WAV_BYTES = MAX_VOICE_PCM_BYTES + 44
+# Keep the socket persistent while idle; apply this timeout only after audio_start.
+VOICE_UPLOAD_IDLE_TIMEOUT_SECONDS = 20
+VOICE_PROCESSING_TIMEOUT_SECONDS = 60
 TIMEZONE = ZoneInfo(os.getenv("SARA_TIMEZONE", "Asia/Kolkata"))
 DB_PATH = os.getenv("SARA_DB_PATH", "sara_data.db")
 PARENT_DASHBOARD_TOKEN = os.getenv("PARENT_DASHBOARD_TOKEN", "").strip()
@@ -91,10 +94,13 @@ notification_task = None
 # Per-connection PCM buffers for the chunked voice transport.
 
 
-async def gemini_generate_content_with_retry(client, *, stage: str, **kwargs):
-    """Retry transient Gemini failures; fail over immediately on exhausted daily quota."""
+async def gemini_generate_content_with_retry(
+    client, *, stage: str, max_attempts: int = 3,
+    initial_delay: float = 0.75, **kwargs
+):
+    """Retry transient Gemini failures; voice stages can use a shorter retry budget."""
     retryable_statuses = {429, 500, 502, 503, 504}
-    max_attempts = 3
+    max_attempts = max(1, min(3, int(max_attempts)))
     for attempt in range(max_attempts):
         try:
             return await asyncio.to_thread(client.models.generate_content, **kwargs)
@@ -115,7 +121,7 @@ async def gemini_generate_content_with_retry(client, *, stage: str, **kwargs):
             )
             if daily_quota_exhausted or status not in retryable_statuses or attempt == max_attempts - 1:
                 raise
-            delay = 0.75 * (2 ** attempt)
+            delay = max(0.0, float(initial_delay)) * (2 ** attempt)
             log.warning("Gemini %s transient failure: HTTP %s; retry %d/%d in %.2fs",
                         stage, status, attempt + 1, max_attempts - 1, delay)
             await asyncio.sleep(delay)
@@ -729,7 +735,8 @@ Child's latest message: {message[:500]}"""
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
             result = await gemini_generate_content_with_retry(
-                client, stage="child_reply", model=GEMINI_MODEL, contents=prompt
+                client, stage="child_reply", model=GEMINI_MODEL,
+                max_attempts=2, initial_delay=0.25, contents=prompt
             )
             reply, track = parse_ai_json(result.text, fallback_text, fallback_track)
             if reply:
@@ -887,6 +894,7 @@ If speech is unclear, transcript should be "" and use track 8."""
             audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
             result = await gemini_generate_content_with_retry(
                 client, stage="audio_understanding", model=GEMINI_MODEL,
+                max_attempts=2, initial_delay=0.25,
                 contents=[prompt, audio_part],
             )
             raw = (result.text or "").strip()
@@ -2306,7 +2314,11 @@ async def send_pcm_stream(ws: WebSocket, device_id: str, reply: str, source: str
     TTS is synthesized per short response, then transported incrementally. This is
     chunked playback transport (not token-by-token/live TTS synthesis).
     """
+    synthesis_started = asyncio.get_running_loop().time()
     wav_bytes = await generate_sara_speech(reply)
+    log.info("TTS synthesis ready: elapsed_ms=%.0f wav_bytes=%d",
+             (asyncio.get_running_loop().time() - synthesis_started) * 1000,
+             len(wav_bytes))
     with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
         channels = wav.getnchannels()
         sample_width = wav.getsampwidth()
@@ -2326,9 +2338,14 @@ async def send_pcm_stream(ws: WebSocket, device_id: str, reply: str, source: str
     chunks_sent = 0
     log.info("TTS WebSocket binary delivery started: pcm_bytes=%d chunk_bytes=%d",
              len(pcm), chunk_bytes)
+    first_chunk_started = asyncio.get_running_loop().time()
     for offset in range(0, len(pcm), chunk_bytes):
         await ws.send_bytes(pcm[offset:offset + chunk_bytes])
         chunks_sent += 1
+        if chunks_sent == 1:
+            log.info("TTS first binary chunk sent: elapsed_after_synthesis_ms=%.0f bytes=%d",
+                     (asyncio.get_running_loop().time() - first_chunk_started) * 1000,
+                     min(chunk_bytes, len(pcm)))
         await asyncio.sleep(0)
     await ws.send_json({"type": "audio_end", "bytes": len(pcm), "chunks": chunks_sent})
     log.info("TTS WebSocket binary delivery completed: chunks=%d pcm_bytes=%d",
@@ -2374,7 +2391,11 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
         log.warning("Voice PCM rejected by recognizer: sample_rate=%d", sample_rate)
         await ws.send_json({"type": "voice_error", "message": "Current speech recognizer requires 8000 Hz mono PCM."})
         return
+    stage_started = asyncio.get_running_loop().time()
     transcript, fallback_text, fallback_track, mode = await understand_audio(wav_bytes)
+    log.info("Voice stage completed: stage=understanding elapsed_ms=%.0f mode=%s transcript=%s",
+             (asyncio.get_running_loop().time() - stage_started) * 1000,
+             mode, bool(transcript))
     accepted_transcript = transcript
     wake_match = re.match(r"^(?:hey|hi)?\s*sara\b[\s,.:!?-]*", transcript, flags=re.IGNORECASE) if transcript else None
     wake_activated = bool(wake_match)
@@ -2393,7 +2414,11 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
     if wake_activated and not accepted_transcript:
         reply, track, reply_mode = "I'm here! What would you like to ask me?", TRACKS["encouragement"], "wake_word"
     elif accepted_transcript:
+        reply_started = asyncio.get_running_loop().time()
         reply, track, reply_mode = await handle_child_transcript(device_id, accepted_transcript)
+        log.info("Voice stage completed: stage=reply elapsed_ms=%.0f mode=%s",
+                 (asyncio.get_running_loop().time() - reply_started) * 1000,
+                 reply_mode)
     else:
         reply, track, reply_mode = fallback_text or fallback, fallback_track, mode
     log.info("Voice recognition result: mode=%s transcribed=%s wake_activated=%s pcm_bytes=%d",
@@ -2601,13 +2626,33 @@ async def device_ws(ws: WebSocket, device_id: str):
     pcm_buffer = bytearray()
     pcm_sample_rate = 8000
     pcm_overflow = False
+    pcm_upload_started_at = None
     try:
         await ws.send_json({
             "type": "sara_action", "action": "display",
             "text": "Sara AI connected", "track": 0,
         })
         while True:
-            packet = await ws.receive()
+            try:
+                if pcm_upload_started_at is None:
+                    packet = await ws.receive()
+                else:
+                    packet = await asyncio.wait_for(
+                        ws.receive(), timeout=VOICE_UPLOAD_IDLE_TIMEOUT_SECONDS
+                    )
+            except asyncio.TimeoutError:
+                log.warning("Voice upload idle timeout: device=%s bytes_received=%d timeout_seconds=%d",
+                            device_id, len(pcm_buffer), VOICE_UPLOAD_IDLE_TIMEOUT_SECONDS)
+                pcm_buffer.clear()
+                pcm_overflow = False
+                pcm_upload_started_at = None
+                await ws.send_json({
+                    "type": "voice_error",
+                    "stage": "upload",
+                    "message": "Voice upload timed out. Please try again."
+                })
+                continue
+
             if packet.get("type") == "websocket.disconnect":
                 break
             if packet.get("bytes") is not None:
@@ -2631,8 +2676,10 @@ async def device_ws(ws: WebSocket, device_id: str):
             if msg_type == "audio_start":
                 pcm_buffer.clear()
                 pcm_overflow = False
+                pcm_upload_started_at = asyncio.get_running_loop().time()
                 pcm_sample_rate = int(data.get("sample_rate", 8000))
-                log.info("Voice turn started: sample_rate=%d", pcm_sample_rate)
+                log.info("Voice turn started: sample_rate=%d upload_cap_bytes=%d",
+                         pcm_sample_rate, MAX_VOICE_PCM_BYTES)
                 if pcm_sample_rate not in (8000, 16000):
                     await ws.send_json({"type": "voice_error", "message": "Use 8000 or 16000 Hz mono PCM."})
                 else:
@@ -2641,12 +2688,28 @@ async def device_ws(ws: WebSocket, device_id: str):
             elif msg_type == "audio_end":
                 if pcm_overflow:
                     log.warning("Voice turn discarded after buffer overflow")
-                    await ws.send_json({"type": "voice_error", "message": "Voice turn exceeded the 9-second audio limit. Please try a shorter turn."})
+                    await ws.send_json({"type": "voice_error", "message": "Voice turn exceeded the 12-second audio limit. Please try a shorter turn."})
                 else:
-                    log.info("Voice turn ended: bytes=%d sample_rate=%d", len(pcm_buffer), pcm_sample_rate)
-                    await process_pcm_utterance(ws, device_id, pcm_buffer, pcm_sample_rate)
+                    upload_ms = ((asyncio.get_running_loop().time() - pcm_upload_started_at) * 1000
+                                 if pcm_upload_started_at is not None else 0.0)
+                    log.info("Voice upload completed: bytes=%d sample_rate=%d upload_elapsed_ms=%.0f",
+                             len(pcm_buffer), pcm_sample_rate, upload_ms)
+                    try:
+                        await asyncio.wait_for(
+                            process_pcm_utterance(ws, device_id, pcm_buffer, pcm_sample_rate),
+                            timeout=VOICE_PROCESSING_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        log.error("Voice processing timeout: device=%s timeout_seconds=%d",
+                                  device_id, VOICE_PROCESSING_TIMEOUT_SECONDS)
+                        await ws.send_json({
+                            "type": "voice_error",
+                            "stage": "processing",
+                            "message": "Sara is taking too long to respond. Please try again."
+                        })
                 pcm_buffer.clear()
                 pcm_overflow = False
+                pcm_upload_started_at = None
                 continue
 
             if msg_type in ("device_event", "event"):
