@@ -838,58 +838,78 @@ async def _kokoro_speech_wav(text: str) -> bytes:
 
 
 async def generate_sara_speech(text: str) -> bytes:
-    """Prefer hosted Kokoro-82M; fall back to Edge TTS; return 24 kHz mono PCM WAV."""
+    """Generate 24 kHz mono PCM WAV using Kokoro, OpenAI, then Edge compatibility fallback."""
     clean_text = " ".join(str(text).split())[:240]
     if not clean_text:
         raise ValueError("Speech text is empty")
 
     started_at = asyncio.get_running_loop().time()
+    failures = []
+
     if KOKORO_TTS_URL:
         try:
-            log.info("Kokoro TTS started: voice=%s model=%s chars=%d",
+            log.info("TTS provider started: provider=kokoro voice=%s model=%s chars=%d",
                      KOKORO_TTS_VOICE, KOKORO_TTS_MODEL, len(clean_text))
             raw_audio = await _kokoro_speech_wav(clean_text)
             wav_bytes = await asyncio.to_thread(_normalize_tts_wav, raw_audio, "Kokoro")
-            log.info("Kokoro TTS succeeded: voice=%s wav_bytes=%d elapsed_ms=%.0f",
-                     KOKORO_TTS_VOICE, len(wav_bytes),
-                     (asyncio.get_running_loop().time() - started_at) * 1000)
+            log.info("TTS provider succeeded: provider=kokoro wav_bytes=%d elapsed_ms=%.0f",
+                     len(wav_bytes), (asyncio.get_running_loop().time() - started_at) * 1000)
             return wav_bytes
         except Exception as exc:
-            log.warning("Kokoro TTS failed; falling back to Edge TTS (%s)", type(exc).__name__)
+            failures.append("kokoro:" + type(exc).__name__)
+            log.exception("Kokoro TTS failed; trying next configured provider")
+
+    if OPENAI_API_KEY:
+        try:
+            log.info("TTS provider started: provider=openai model=%s voice=%s chars=%d",
+                     OPENAI_TTS_MODEL, OPENAI_TTS_VOICE, len(clean_text))
+            raw_audio = await openai_speech_wav(clean_text)
+            wav_bytes = await asyncio.to_thread(_normalize_tts_wav, raw_audio, "OpenAI")
+            log.info("TTS provider succeeded: provider=openai wav_bytes=%d elapsed_ms=%.0f",
+                     len(wav_bytes), (asyncio.get_running_loop().time() - started_at) * 1000)
+            return wav_bytes
+        except Exception as exc:
+            failures.append("openai:" + type(exc).__name__)
+            log.exception("OpenAI TTS failed; trying Edge compatibility fallback")
 
     voice = os.getenv("SARA_EDGE_VOICE", "en-IN-KavyaNeural").strip()
     rate = os.getenv("SARA_EDGE_RATE", "-5%").strip()
     pitch = os.getenv("SARA_EDGE_PITCH", "+2Hz").strip()
-    log.info("Edge TTS fallback started: voice=%s chars=%d", voice, len(clean_text))
-    communicate = edge_tts.Communicate(text=clean_text, voice=voice, rate=rate, pitch=pitch)
-    mp3_buffer = bytearray()
-    async for chunk in communicate.stream():
-        if chunk.get("type") == "audio":
-            mp3_buffer.extend(chunk.get("data", b""))
-    if not mp3_buffer:
-        raise RuntimeError("Edge TTS returned no audio data")
-    decoded = miniaudio.decode(
-        bytes(mp3_buffer),
-        output_format=miniaudio.SampleFormat.SIGNED16,
-        nchannels=1,
-        sample_rate=24000,
-    )
-    pcm = decoded.samples
-    if not pcm:
-        raise RuntimeError("Edge TTS decoding returned empty PCM")
-    wav_buffer = io.BytesIO()
-    with wave.open(wav_buffer, "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(24000)
-        wav_file.writeframes(pcm)
-    wav_bytes = wav_buffer.getvalue()
-    log.info("Edge TTS fallback succeeded: voice=%s pcm_bytes=%d elapsed_ms=%.0f",
-             voice, len(pcm), (asyncio.get_running_loop().time() - started_at) * 1000)
-    return wav_bytes
+    try:
+        log.info("TTS provider started: provider=edge voice=%s chars=%d", voice, len(clean_text))
+        communicate = edge_tts.Communicate(text=clean_text, voice=voice, rate=rate, pitch=pitch)
+        mp3_buffer = bytearray()
+        async for chunk in communicate.stream():
+            if chunk.get("type") == "audio":
+                mp3_buffer.extend(chunk.get("data", b""))
+        if not mp3_buffer:
+            raise RuntimeError("Edge TTS returned no audio data")
+        decoded = miniaudio.decode(
+            bytes(mp3_buffer),
+            output_format=miniaudio.SampleFormat.SIGNED16,
+            nchannels=1,
+            sample_rate=24000,
+        )
+        pcm = decoded.samples
+        if not pcm:
+            raise RuntimeError("Edge TTS decoding returned empty PCM")
+        wav_buffer = io.BytesIO()
+        with wave.open(wav_buffer, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(24000)
+            wav_file.writeframes(pcm)
+        wav_bytes = wav_buffer.getvalue()
+        log.info("TTS provider succeeded: provider=edge wav_bytes=%d elapsed_ms=%.0f",
+                 len(wav_bytes), (asyncio.get_running_loop().time() - started_at) * 1000)
+        return wav_bytes
+    except Exception as exc:
+        failures.append("edge:" + type(exc).__name__)
+        log.exception("Edge TTS failed")
+        raise RuntimeError("All configured SARA TTS providers failed (" + ", ".join(failures) + ")") from exc
 
 async def understand_audio(wav_bytes: bytes):
-    """Understand one validated child utterance with Gemini primary and OpenAI STT fallback."""
+    """Understand one validated child utterance with SARA Whisper, Gemini, then OpenAI STT fallback."""
     fallback_text = "I couldn't hear that clearly. Please try saying it again."
     if len(wav_bytes) < 1000 or len(wav_bytes) > MAX_VOICE_WAV_BYTES:
         log.warning("Voice WAV rejected: bytes=%d allowed=1000..%d",
@@ -926,8 +946,11 @@ Return ONLY JSON in this exact shape:
 If speech is unclear, transcript should be "" and use track 8."""
     if sara_brain_transcribe is not None and os.getenv("SARA_BRAIN_URL", "").strip():
         try:
-            transcript = await sara_brain_transcribe(wav_bytes)
-            return transcript, fallback_text, TRACKS["retry"], "sara_brain_whisper"
+            transcript = (await sara_brain_transcribe(wav_bytes) or "").strip()[:300]
+            if transcript:
+                log.info("STT provider succeeded: provider=sara_brain_whisper chars=%d", len(transcript))
+                return transcript, fallback_text, TRACKS["retry"], "sara_brain_whisper"
+            log.warning("SARA Brain Whisper returned an empty transcript; falling through to secondary STT")
         except Exception as exc:
             log.warning("SARA Brain Whisper failed; trying configured provider (%s)", type(exc).__name__)
     if GEMINI_API_KEY and genai is not None and types is not None:
