@@ -700,6 +700,19 @@ def parse_ai_json(raw: str, fallback_text: str, fallback_track: int):
     except Exception:
         return fallback_text, fallback_track
 
+def parse_sara_brain_reply(raw: str, fallback_text: str, fallback_track: int):
+    """Accept the requested JSON format, but tolerate a plain-text model answer."""
+    clean = (raw or "").strip()
+    if clean.startswith("```"):
+        clean = clean.replace("```json", "").replace("```", "").strip()
+    try:
+        data = json.loads(clean)
+        if isinstance(data, dict):
+            return parse_ai_json(clean, fallback_text, fallback_track)
+    except (ValueError, TypeError):
+        pass
+    return (clean[:240], fallback_track) if clean else (fallback_text, fallback_track)
+
 
 def child_conversation_context(device_id: str) -> list[dict[str, str]]:
     """Return recent in-memory turns; expire idle sessions and never persist child text."""
@@ -747,7 +760,7 @@ Child's latest message: {message[:500]}"""
     if sara_brain_chat is not None and os.getenv("SARA_BRAIN_URL", "").strip():
         try:
             raw = await sara_brain_chat(prompt, max_tokens=140)
-            reply, track = parse_ai_json(raw, fallback_text, fallback_track)
+            reply, track = parse_sara_brain_reply(raw, fallback_text, fallback_track)
             if reply:
                 if device_id:
                     remember_child_turn(device_id, message, reply)
