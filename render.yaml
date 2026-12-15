@@ -25,6 +25,8 @@ services:
         value: Kore
       - key: SARA_BRAIN_URL
         sync: false
+      - key: SARA_WAKE_WORD_REQUIRED
+        value: "false"
       - key: SARA_BRAIN_API_KEY
         sync: false
       - key: SARA_BRAIN_API_NAME
