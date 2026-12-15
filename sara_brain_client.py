@@ -32,7 +32,7 @@ async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
     timeout = httpx.Timeout(120.0, connect=20.0)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         start = await client.post(
-            f"{SARA_BRAIN_URL}/call/{SARA_BRAIN_API_NAME}",
+            f"{SARA_BRAIN_URL}/gradio_api/call/{SARA_BRAIN_API_NAME}",
             headers={**_headers(), "Content-Type": "application/json"},
             json=payload,
         )
@@ -42,7 +42,7 @@ async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
             raise RuntimeError("SARA Brain Gradio API did not return an event_id")
 
         result = await client.get(
-            f"{SARA_BRAIN_URL}/call/{SARA_BRAIN_API_NAME}/{event_id}",
+            f"{SARA_BRAIN_URL}/gradio_api/call/{SARA_BRAIN_API_NAME}/{event_id}",
             headers={**_headers(), "Accept": "text/event-stream"},
         )
         result.raise_for_status()
