@@ -188,7 +188,7 @@ def _transcribe_sync(wav_bytes: bytes) -> str:
 
 
 async def sara_brain_transcribe(wav_bytes: bytes) -> str:
-    """SARA-owned Whisper STT. Never falls through to Gemini/OpenAI STT."""
+    """Try SARA-owned Whisper STT; return empty on failure so main.py can use fallbacks."""
     if not wav_bytes or len(wav_bytes) < 1000:
         log.warning("SARA Whisper skipped: empty or too-short WAV")
         return ""
@@ -200,6 +200,5 @@ async def sara_brain_transcribe(wav_bytes: bytes) -> str:
     except asyncio.TimeoutError:
         log.error("SARA Whisper timed out after %ds", SARA_STT_TIMEOUT_SECONDS)
     except Exception as exc:
-        # Returning empty keeps main.py from falling through to paid STT APIs.
-        log.exception("SARA Whisper failed: %s", type(exc).__name__)
+        log.exception("SARA Whisper failed; caller may use its configured STT fallback: %s", type(exc).__name__)
     return ""
