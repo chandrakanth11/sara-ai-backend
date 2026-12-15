@@ -1,0 +1,10 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+numpy==2.1.3
+scipy==1.15.1
+soundfile==0.13.1
+transformers==4.48.3
+accelerate==1.3.0
+safetensors==0.5.2
+kokoro==0.9.4

@@ -15,6 +15,11 @@ import struct
 import httpx
 import edge_tts
 import miniaudio
+try:
+    from sara_brain_client import sara_brain_chat, sara_brain_transcribe
+except ImportError:
+    sara_brain_chat = None
+    sara_brain_transcribe = None
 import psycopg
 from psycopg.rows import dict_row
 from datetime import datetime, timezone, timedelta
@@ -625,6 +630,14 @@ Never ask for the child's name, address, school, phone number, passwords or othe
 If the child mentions danger, injury or fear, tell them to go to a trusted grown-up immediately.
 Keep your response under 35 words. Return only the response text.
 Child's request: {question[:240]}"""
+    if sara_brain_chat is not None and os.getenv("SARA_BRAIN_URL", "").strip():
+        try:
+            raw = await sara_brain_chat(prompt, max_tokens=120)
+            reply = " ".join(raw.split())[:240]
+            if reply:
+                return reply, TRACKS["study"], "sara_brain_learning"
+        except Exception as exc:
+            log.warning("SARA Brain learning failed; trying configured provider (%s)", type(exc).__name__)
     if GEMINI_API_KEY and genai is not None:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
@@ -687,6 +700,19 @@ def parse_ai_json(raw: str, fallback_text: str, fallback_track: int):
     except Exception:
         return fallback_text, fallback_track
 
+def parse_sara_brain_reply(raw: str, fallback_text: str, fallback_track: int):
+    """Accept the requested JSON format, but tolerate a plain-text model answer."""
+    clean = (raw or "").strip()
+    if clean.startswith("```"):
+        clean = clean.replace("```json", "").replace("```", "").strip()
+    try:
+        data = json.loads(clean)
+        if isinstance(data, dict):
+            return parse_ai_json(clean, fallback_text, fallback_track)
+    except (ValueError, TypeError):
+        pass
+    return (clean[:240], fallback_track) if clean else (fallback_text, fallback_track)
+
 
 def child_conversation_context(device_id: str) -> list[dict[str, str]]:
     """Return recent in-memory turns; expire idle sessions and never persist child text."""
@@ -731,6 +757,16 @@ Return only JSON: {{"reply":"short child-friendly response","track":7}}
 Recent conversation (may be empty):
 {history_text or "(none)"}
 Child's latest message: {message[:500]}"""
+    if sara_brain_chat is not None and os.getenv("SARA_BRAIN_URL", "").strip():
+        try:
+            raw = await sara_brain_chat(prompt, max_tokens=140)
+            reply, track = parse_sara_brain_reply(raw, fallback_text, fallback_track)
+            if reply:
+                if device_id:
+                    remember_child_turn(device_id, message, reply)
+                return reply, track, "sara_brain"
+        except Exception as exc:
+            log.warning("SARA Brain chat failed; trying configured provider (%s)", type(exc).__name__)
     if GEMINI_API_KEY and genai is not None:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
@@ -758,7 +794,7 @@ Child's latest message: {message[:500]}"""
         remember_child_turn(device_id, message, fallback_text)
     return fallback_text, fallback_track, "offline_fallback"
 
-async def _normalize_tts_wav(audio_bytes: bytes, provider: str) -> bytes:
+def _normalize_tts_wav(audio_bytes: bytes, provider: str) -> bytes:
     """Normalize provider audio to the ESP32 contract: WAV, 24 kHz, mono, signed 16-bit."""
     if not (audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE"):
         raise RuntimeError(f"{provider} did not return a WAV file")
@@ -888,6 +924,12 @@ Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
 Return ONLY JSON in this exact shape:
 {"transcript":"what the child said","reply":"Sara's short answer","track":7}
 If speech is unclear, transcript should be "" and use track 8."""
+    if sara_brain_transcribe is not None and os.getenv("SARA_BRAIN_URL", "").strip():
+        try:
+            transcript = await sara_brain_transcribe(wav_bytes)
+            return transcript, fallback_text, TRACKS["retry"], "sara_brain_whisper"
+        except Exception as exc:
+            log.warning("SARA Brain Whisper failed; trying configured provider (%s)", type(exc).__name__)
     if GEMINI_API_KEY and genai is not None and types is not None:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
@@ -1530,14 +1572,14 @@ def config():
     return {
         "device_id": DEVICE_ID,
         "websocket_path": f"/ws/voice/{DEVICE_ID}",
-        "ai_enabled": bool((GEMINI_API_KEY and genai is not None) or OPENAI_API_KEY),
-        "ai_provider": "Google Gemini primary with OpenAI fallback",
+        "ai_enabled": bool((os.getenv("SARA_BRAIN_URL", "").strip()) or (GEMINI_API_KEY and genai is not None) or OPENAI_API_KEY),
+        "ai_provider": "SARA Brain (optional) with configured Gemini/OpenAI fallbacks",
         "audio_input": "8kHz mono PCM WAV over authenticated WebSocket",
         "audio_output": "24 kHz mono PCM generated by Microsoft Edge TTS and streamed over the authenticated WebSocket",
         "tts_enabled": has_tts_provider(),
-        "tts_provider": "Microsoft Edge TTS",
-        "tts_model": "edge-tts",
-        "tts_voice": os.getenv("SARA_EDGE_VOICE", "en-IN-KavyaNeural").strip(),
+        "tts_provider": "Kokoro-82M when configured, otherwise Microsoft Edge TTS",
+        "tts_model": "kokoro-or-edge-tts",
+        "tts_voice": KOKORO_TTS_VOICE if KOKORO_TTS_URL else os.getenv("SARA_EDGE_VOICE", "en-IN-KavyaNeural").strip(),
         "timezone": str(TIMEZONE),
         "track_map": TRACKS,
         "parent_safety": {

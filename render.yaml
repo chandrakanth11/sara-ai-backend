@@ -15,6 +15,20 @@ services:
         value: gemini-3.8-flash-tts
       - key: SARA_TTS_VOICE
         value: Kore
+      - key: SARA_BRAIN_URL
+        sync: false
+      - key: SARA_BRAIN_API_KEY
+        sync: false
+      - key: SARA_BRAIN_API_NAME
+        value: sara_reply
+      - key: KOKORO_TTS_URL
+        sync: false
+      - key: KOKORO_TTS_API_KEY
+        sync: false
+      - key: KOKORO_TTS_MODEL
+        value: kokoro
+      - key: KOKORO_TTS_VOICE
+        value: af_heart
       - key: OPENAI_API_KEY
         sync: false
       - key: OPENAI_CHAT_MODEL
