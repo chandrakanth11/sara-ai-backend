@@ -69,9 +69,30 @@ async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
 
     if not isinstance(completed_data, list) or not completed_data:
         raise RuntimeError("SARA Brain Gradio API returned no completed output")
-    result_text = " ".join(str(completed_data[0] or "").split())[:1000]
+    # ChatInterface's public API can return [api_response, chatbot_state].
+    # Extract the newest assistant message rather than assuming element zero
+    # is a plain string across Gradio versions.
+    candidates = []
+
+    def collect(value):
+        if isinstance(value, str):
+            if value.strip():
+                candidates.append(value.strip())
+        elif isinstance(value, dict):
+            if value.get("role") == "assistant":
+                collect(value.get("content"))
+            elif "text" in value:
+                collect(value.get("text"))
+            elif "content" in value:
+                collect(value.get("content"))
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    collect(completed_data)
+    result_text = " ".join(candidates[-1].split())[:1000] if candidates else ""
     if not result_text:
-        raise RuntimeError("SARA Brain returned an empty response")
+        raise RuntimeError("SARA Brain returned no assistant text")
     return result_text
 
 
