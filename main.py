@@ -49,6 +49,10 @@ OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip()
 OPENAI_STT_MODEL = os.getenv("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe").strip()
 OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts").strip()
 OPENAI_TTS_VOICE = os.getenv("OPENAI_TTS_VOICE", "coral").strip()
+KOKORO_TTS_URL = os.getenv("KOKORO_TTS_URL", "").strip()
+KOKORO_TTS_API_KEY = os.getenv("KOKORO_TTS_API_KEY", "").strip()
+KOKORO_TTS_MODEL = os.getenv("KOKORO_TTS_MODEL", "kokoro").strip()
+KOKORO_TTS_VOICE = os.getenv("KOKORO_TTS_VOICE", "af_heart").strip()
 # ESP32 VAD can send up to 9 seconds of 8 kHz, mono, signed 16-bit PCM.
 # 8,000 samples/sec * 2 bytes/sample * 9 sec = 144,000 bytes.
 # Keep a little headroom while enforcing the same cap at every receive/validation stage.
@@ -747,33 +751,80 @@ Child's latest message: {message[:500]}"""
         remember_child_turn(device_id, message, fallback_text)
     return fallback_text, fallback_track, "offline_fallback"
 
+async def _normalize_tts_wav(audio_bytes: bytes, provider: str) -> bytes:
+    """Normalize provider audio to the ESP32 contract: WAV, 24 kHz, mono, signed 16-bit."""
+    if not (audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE"):
+        raise RuntimeError(f"{provider} did not return a WAV file")
+    decoded = miniaudio.decode(
+        audio_bytes,
+        output_format=miniaudio.SampleFormat.SIGNED16,
+        nchannels=1,
+        sample_rate=24000,
+    )
+    pcm = decoded.samples
+    if not pcm:
+        raise RuntimeError(f"{provider} returned empty audio")
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(24000)
+        wav_file.writeframes(pcm)
+    return wav_buffer.getvalue()
+
+
+async def _kokoro_speech_wav(text: str) -> bytes:
+    """Call a separately hosted OpenAI-compatible Kokoro-82M TTS service."""
+    if not KOKORO_TTS_URL:
+        raise RuntimeError("Kokoro TTS endpoint is not configured")
+    headers = {"Content-Type": "application/json"}
+    if KOKORO_TTS_API_KEY:
+        headers["Authorization"] = f"Bearer {KOKORO_TTS_API_KEY}"
+    payload = {
+        "model": KOKORO_TTS_MODEL,
+        "voice": KOKORO_TTS_VOICE,
+        "input": text[:240],
+        "response_format": "wav",
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
+        response = await client.post(KOKORO_TTS_URL, headers=headers, json=payload)
+    if response.is_error:
+        log.error("Kokoro TTS failed: HTTP %d", response.status_code)
+    response.raise_for_status()
+    return response.content
+
+
 async def generate_sara_speech(text: str) -> bytes:
-    """Generate SARA speech with Microsoft Edge TTS and return 24 kHz mono PCM WAV."""
+    """Prefer hosted Kokoro-82M; fall back to Edge TTS; return 24 kHz mono PCM WAV."""
     clean_text = " ".join(str(text).split())[:240]
     if not clean_text:
         raise ValueError("Speech text is empty")
 
+    started_at = asyncio.get_running_loop().time()
+    if KOKORO_TTS_URL:
+        try:
+            log.info("Kokoro TTS started: voice=%s model=%s chars=%d",
+                     KOKORO_TTS_VOICE, KOKORO_TTS_MODEL, len(clean_text))
+            raw_audio = await _kokoro_speech_wav(clean_text)
+            wav_bytes = await asyncio.to_thread(_normalize_tts_wav, raw_audio, "Kokoro")
+            log.info("Kokoro TTS succeeded: voice=%s wav_bytes=%d elapsed_ms=%.0f",
+                     KOKORO_TTS_VOICE, len(wav_bytes),
+                     (asyncio.get_running_loop().time() - started_at) * 1000)
+            return wav_bytes
+        except Exception as exc:
+            log.warning("Kokoro TTS failed; falling back to Edge TTS (%s)", type(exc).__name__)
+
     voice = os.getenv("SARA_EDGE_VOICE", "en-IN-KavyaNeural").strip()
     rate = os.getenv("SARA_EDGE_RATE", "-5%").strip()
     pitch = os.getenv("SARA_EDGE_PITCH", "+2Hz").strip()
-    started_at = asyncio.get_running_loop().time()
-    log.info("Edge TTS started: voice=%s chars=%d", voice, len(clean_text))
-
-    communicate = edge_tts.Communicate(
-        text=clean_text,
-        voice=voice,
-        rate=rate,
-        pitch=pitch,
-    )
+    log.info("Edge TTS fallback started: voice=%s chars=%d", voice, len(clean_text))
+    communicate = edge_tts.Communicate(text=clean_text, voice=voice, rate=rate, pitch=pitch)
     mp3_buffer = bytearray()
     async for chunk in communicate.stream():
         if chunk.get("type") == "audio":
             mp3_buffer.extend(chunk.get("data", b""))
-
     if not mp3_buffer:
         raise RuntimeError("Edge TTS returned no audio data")
-
-    # Decode MP3 and resample to the exact format expected by the ESP32.
     decoded = miniaudio.decode(
         bytes(mp3_buffer),
         output_format=miniaudio.SampleFormat.SIGNED16,
@@ -782,19 +833,16 @@ async def generate_sara_speech(text: str) -> bytes:
     )
     pcm = decoded.samples
     if not pcm:
-        raise RuntimeError("Edge TTS MP3 decoding returned empty PCM")
-
+        raise RuntimeError("Edge TTS decoding returned empty PCM")
     wav_buffer = io.BytesIO()
     with wave.open(wav_buffer, "wb") as wav_file:
         wav_file.setnchannels(1)
         wav_file.setsampwidth(2)
         wav_file.setframerate(24000)
         wav_file.writeframes(pcm)
-
     wav_bytes = wav_buffer.getvalue()
-    log.info("Edge TTS succeeded: voice=%s mp3_bytes=%d pcm_bytes=%d elapsed_ms=%.0f",
-             voice, len(mp3_buffer), len(pcm),
-             (asyncio.get_running_loop().time() - started_at) * 1000)
+    log.info("Edge TTS fallback succeeded: voice=%s pcm_bytes=%d elapsed_ms=%.0f",
+             voice, len(pcm), (asyncio.get_running_loop().time() - started_at) * 1000)
     return wav_bytes
 
 async def understand_audio(wav_bytes: bytes):
