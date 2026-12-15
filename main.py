@@ -2338,7 +2338,7 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
         return
     transcript, fallback_text, fallback_track, mode = await understand_audio(wav_bytes)
     accepted_transcript = transcript
-    wake_match = re.match(r"^(?:hey|hi)?\\s*sara\\b[\\s,.:!?-]*", transcript, flags=re.IGNORECASE) if transcript else None
+    wake_match = re.match(r"^(?:hey|hi)?\s*sara\b[\s,.:!?-]*", transcript, flags=re.IGNORECASE) if transcript else None
     wake_activated = bool(wake_match)
     if SARA_WAKE_WORD_REQUIRED and transcript:
         now_mono = asyncio.get_running_loop().time()
