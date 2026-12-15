@@ -13,6 +13,8 @@ import uuid
 import re
 import struct
 import httpx
+import edge_tts
+import miniaudio
 import psycopg
 from psycopg.rows import dict_row
 from datetime import datetime, timezone, timedelta
@@ -113,7 +115,8 @@ async def gemini_generate_content_with_retry(client, *, stage: str, **kwargs):
 
 
 def has_tts_provider() -> bool:
-    return bool(OPENAI_API_KEY or (GEMINI_API_KEY and genai is not None and types is not None))
+    # Edge TTS is the default speech provider; no paid API key is required.
+    return True
 
 
 def log_openai_error(stage: str, response: httpx.Response) -> None:
@@ -742,73 +745,54 @@ Child's latest message: {message[:500]}"""
     return fallback_text, fallback_track, "offline_fallback"
 
 async def generate_sara_speech(text: str) -> bytes:
-    """Generate speech with Gemini first and OpenAI TTS as automatic secondary provider."""
+    """Generate SARA speech with Microsoft Edge TTS and return 24 kHz mono PCM WAV."""
     clean_text = " ".join(str(text).split())[:240]
     if not clean_text:
         raise ValueError("Speech text is empty")
 
-    if GEMINI_API_KEY and genai is not None and types is not None:
-        try:
-            tts_prompt = (
-                "Speak the following words in a gentle, warm, reassuring and friendly voice. "
-                "Use clear English, a moderate pace, and natural pauses. "
-                "Do not add or omit words. Text to speak: " + clean_text
-            )
-            client = genai.Client(
-                api_key=GEMINI_API_KEY,
-                http_options={"api_version": "v1beta"},
-            )
-            started_at = asyncio.get_running_loop().time()
-            log.info("Primary TTS started: provider=gemini model=%s voice=%s chars=%d",
-                     SARA_TTS_MODEL, SARA_TTS_VOICE, len(clean_text))
-            response = await gemini_generate_content_with_retry(
-                client, stage="tts", model=SARA_TTS_MODEL, contents=tts_prompt,
-                config=types.GenerateContentConfig(
-                    response_modalities=["AUDIO"],
-                    speech_config=types.SpeechConfig(
-                        voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                voice_name=SARA_TTS_VOICE
-                            )
-                        )
-                    ),
-                ),
-            )
-            audio_bytes = None
-            for candidate in (getattr(response, "candidates", None) or []):
-                content = getattr(candidate, "content", None)
-                for part in (getattr(content, "parts", None) or []):
-                    inline_data = getattr(part, "inline_data", None)
-                    data = getattr(inline_data, "data", None) if inline_data else None
-                    if data:
-                        audio_bytes = data.encode("latin1") if isinstance(data, str) else bytes(data)
-                        break
-                if audio_bytes:
-                    break
-            if not audio_bytes:
-                raise RuntimeError("Gemini TTS returned no audio data")
-            if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
-                log.info("Primary TTS succeeded: provider=gemini elapsed_ms=%.0f bytes=%d",
-                         (asyncio.get_running_loop().time() - started_at) * 1000, len(audio_bytes))
-                return audio_bytes
-            wav_buffer = io.BytesIO()
-            with wave.open(wav_buffer, "wb") as wav_file:
-                wav_file.setnchannels(1)
-                wav_file.setsampwidth(2)
-                wav_file.setframerate(24000)
-                wav_file.writeframes(audio_bytes)
-            log.info("Primary TTS succeeded: provider=gemini raw_pcm_bytes=%d", len(audio_bytes))
-            return wav_buffer.getvalue()
-        except Exception as exc:
-            log.warning("Primary TTS failed; activating secondary provider (%s)", type(exc).__name__)
+    voice = os.getenv("SARA_EDGE_VOICE", "en-IN-KavyaNeural").strip()
+    rate = os.getenv("SARA_EDGE_RATE", "-5%").strip()
+    pitch = os.getenv("SARA_EDGE_PITCH", "+2Hz").strip()
+    started_at = asyncio.get_running_loop().time()
+    log.info("Edge TTS started: voice=%s chars=%d", voice, len(clean_text))
 
-    if OPENAI_API_KEY:
-        try:
-            return await openai_speech_wav(clean_text)
-        except Exception as exc:
-            log.exception("Secondary TTS provider failed (%s)", type(exc).__name__)
-            raise RuntimeError("Both configured speech providers failed") from exc
-    raise RuntimeError("No speech provider is configured or available")
+    communicate = edge_tts.Communicate(
+        text=clean_text,
+        voice=voice,
+        rate=rate,
+        pitch=pitch,
+    )
+    mp3_buffer = bytearray()
+    async for chunk in communicate.stream():
+        if chunk.get("type") == "audio":
+            mp3_buffer.extend(chunk.get("data", b""))
+
+    if not mp3_buffer:
+        raise RuntimeError("Edge TTS returned no audio data")
+
+    # Decode MP3 and resample to the exact format expected by the ESP32.
+    decoded = miniaudio.decode(
+        bytes(mp3_buffer),
+        output_format=miniaudio.SampleFormat.SIGNED16,
+        nchannels=1,
+        sample_rate=24000,
+    )
+    pcm = decoded.samples
+    if not pcm:
+        raise RuntimeError("Edge TTS MP3 decoding returned empty PCM")
+
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(24000)
+        wav_file.writeframes(pcm)
+
+    wav_bytes = wav_buffer.getvalue()
+    log.info("Edge TTS succeeded: voice=%s mp3_bytes=%d pcm_bytes=%d elapsed_ms=%.0f",
+             voice, len(mp3_buffer), len(pcm),
+             (asyncio.get_running_loop().time() - started_at) * 1000)
+    return wav_bytes
 
 async def understand_audio(wav_bytes: bytes):
     """Understand one validated child utterance with Gemini primary and OpenAI STT fallback."""
