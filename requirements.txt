@@ -5,3 +5,4 @@ httpx
 psycopg[binary]>=3.2,<4
 edge-tts
 miniaudio
+faster-whisper==1.1.1
