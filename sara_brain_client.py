@@ -5,14 +5,15 @@ performed locally by faster-whisper on the Render service; no Gemini or
 OpenAI transcription API is called.
 """
 import asyncio
-import io
 import json
 import logging
 import os
 import threading
 import time
+import wave
 
 import httpx
+import numpy as np
 
 log = logging.getLogger("sara-ai")
 
@@ -129,13 +130,41 @@ def _get_whisper_model():
     return _whisper_model
 
 
+def _wav_to_16khz_float32(wav_bytes: bytes) -> np.ndarray:
+    """Decode PCM WAV with stdlib wave and resample without PyAV/FFmpeg."""
+    with wave.open(__import__("io").BytesIO(wav_bytes), "rb") as source:
+        channels = source.getnchannels()
+        sample_width = source.getsampwidth()
+        sample_rate = source.getframerate()
+        frames = source.readframes(source.getnframes())
+
+    if channels != 1 or sample_width != 2 or sample_rate not in (8000, 16000):
+        raise ValueError(
+            f"Unsupported WAV format: channels={channels}, width={sample_width}, rate={sample_rate}"
+        )
+    audio = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    if audio.size == 0:
+        return audio
+    if sample_rate == 8000:
+        # Whisper expects 16 kHz mono float32. Linear interpolation is sufficient
+        # for this speech path and avoids the incompatible PyAV decoder entirely.
+        output_length = audio.size * 2
+        old_positions = np.arange(audio.size, dtype=np.float32)
+        new_positions = np.arange(output_length, dtype=np.float32) / 2.0
+        audio = np.interp(new_positions, old_positions, audio).astype(np.float32)
+    return np.ascontiguousarray(audio, dtype=np.float32)
+
+
 def _transcribe_sync(wav_bytes: bytes) -> str:
-    """Run Whisper on an in-memory WAV. Audio is not written to disk or logged."""
+    """Run Whisper on an in-memory PCM WAV; no audio is written to disk."""
     started = time.monotonic()
+    audio = _wav_to_16khz_float32(wav_bytes)
+    if audio.size < 1600:
+        return ""
     with _whisper_inference_lock:
         model = _get_whisper_model()
         segments, info = model.transcribe(
-            io.BytesIO(wav_bytes),
+            audio,
             language="en",
             beam_size=1,
             best_of=1,
@@ -151,7 +180,7 @@ def _transcribe_sync(wav_bytes: bytes) -> str:
         "elapsed_ms=%.0f transcript=%s",
         SARA_STT_MODEL,
         getattr(info, "language", "en"),
-        getattr(info, "duration", 0.0) * 1000,
+        audio.size * 1000 / 16000,
         (time.monotonic() - started) * 1000,
         bool(transcript),
     )
@@ -171,7 +200,6 @@ async def sara_brain_transcribe(wav_bytes: bytes) -> str:
     except asyncio.TimeoutError:
         log.error("SARA Whisper timed out after %ds", SARA_STT_TIMEOUT_SECONDS)
     except Exception as exc:
-        # Return an empty transcript instead of raising: main.py's first STT
-        # provider returns immediately, so Gemini/OpenAI STT are not attempted.
+        # Returning empty keeps main.py from falling through to paid STT APIs.
         log.exception("SARA Whisper failed: %s", type(exc).__name__)
     return ""
