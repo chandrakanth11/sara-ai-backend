@@ -163,14 +163,25 @@ def _transcribe_sync(wav_bytes: bytes) -> str:
         return ""
     with _whisper_inference_lock:
         model = _get_whisper_model()
+        # Reject long low-level room-noise sections that cause repeated
+        # hallucinated phrases in tiny.en on quiet wearable microphone audio.
         segments, info = model.transcribe(
             audio,
             language="en",
-            beam_size=1,
+            beam_size=2,
             best_of=1,
             temperature=0.0,
             condition_on_previous_text=False,
-            vad_filter=False,
+            vad_filter=True,
+            vad_parameters={
+                "threshold": 0.45,
+                "min_speech_duration_ms": 180,
+                "min_silence_duration_ms": 350,
+                "speech_pad_ms": 180,
+            },
+            no_speech_threshold=0.65,
+            log_prob_threshold=-1.0,
+            compression_ratio_threshold=2.4,
             word_timestamps=False,
         )
         transcript = " ".join(segment.text.strip() for segment in segments).strip()
