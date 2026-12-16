@@ -54,8 +54,9 @@ OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip()
 OPENAI_STT_MODEL = os.getenv("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe").strip()
 OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts").strip()
 OPENAI_TTS_VOICE = os.getenv("OPENAI_TTS_VOICE", "coral").strip()
-# Default SARA speech pace: 85% of normal, adjustable through Render environment.
-SARA_TTS_SPEED = max(0.5, min(1.25, float(os.getenv("SARA_TTS_SPEED", "0.85"))))
+# Default SARA speech pace: 75% of normal for a slower, child-friendly delivery.
+# Applies to Kokoro/OpenAI speed controls and the Edge TTS rate fallback.
+SARA_TTS_SPEED = max(0.5, min(1.25, float(os.getenv("SARA_TTS_SPEED", "0.75"))))
 KOKORO_TTS_URL = os.getenv("KOKORO_TTS_URL", "").strip()
 KOKORO_TTS_API_KEY = os.getenv("KOKORO_TTS_API_KEY", "").strip()
 KOKORO_TTS_MODEL = os.getenv("KOKORO_TTS_MODEL", "kokoro").strip()
