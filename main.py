@@ -56,15 +56,14 @@ OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts").strip()
 OPENAI_TTS_VOICE = os.getenv("OPENAI_TTS_VOICE", "coral").strip()
 # Default SARA speech pace: 75% of normal for a slower, child-friendly delivery.
 # Applies to Kokoro/OpenAI speed controls and the Edge TTS rate fallback.
-SARA_TTS_SPEED = max(0.5, min(1.25, float(os.getenv("SARA_TTS_SPEED", "0.75"))))
+SARA_TTS_SPEED = max(0.5, min(1.0, float(os.getenv("SARA_TTS_SPEED", "0.80"))))
 KOKORO_TTS_URL = os.getenv("KOKORO_TTS_URL", "").strip()
 KOKORO_TTS_API_KEY = os.getenv("KOKORO_TTS_API_KEY", "").strip()
 KOKORO_TTS_MODEL = os.getenv("KOKORO_TTS_MODEL", "kokoro").strip()
 KOKORO_TTS_VOICE = os.getenv("KOKORO_TTS_VOICE", "af_heart").strip()
-# ESP32 VAD can send up to 12 seconds of 8 kHz, mono, signed 16-bit PCM.
-# 8,000 samples/sec * 2 bytes/sample * 12 sec = 192,000 bytes.
-# Keep headroom while enforcing the same cap at receive and validation stages.
-MAX_VOICE_PCM_BYTES = 200_000
+# ESP32 live VAD sends up to 12 seconds of 16 kHz mono signed 16-bit PCM.
+# 16,000 samples/sec * 2 bytes/sample * 12 sec = 384,000 bytes.
+MAX_VOICE_PCM_BYTES = 400_000
 MAX_VOICE_WAV_BYTES = MAX_VOICE_PCM_BYTES + 44
 # Keep the socket persistent while idle; apply this timeout only after audio_start.
 VOICE_UPLOAD_IDLE_TIMEOUT_SECONDS = 20
@@ -763,40 +762,18 @@ Recent conversation (may be empty):
 Child's latest message: {message[:500]}"""
     if sara_brain_chat is not None and os.getenv("SARA_BRAIN_URL", "").strip():
         try:
-            raw = await sara_brain_chat(prompt, max_tokens=140)
+            raw = await asyncio.wait_for(sara_brain_chat(prompt, max_tokens=140), timeout=35)
             reply, track = parse_sara_brain_reply(raw, fallback_text, fallback_track)
             if reply:
                 if device_id:
                     remember_child_turn(device_id, message, reply)
                 return reply, track, "sara_brain"
+            log.warning("SARA Brain returned no usable reply; using safe local fallback")
         except Exception as exc:
-            log.warning("SARA Brain chat failed; trying configured provider (%s)", type(exc).__name__)
-    if GEMINI_API_KEY and genai is not None:
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY)
-            result = await gemini_generate_content_with_retry(
-                client, stage="child_reply", model=GEMINI_MODEL,
-                max_attempts=2, initial_delay=0.25, contents=prompt
-            )
-            reply, track = parse_ai_json(result.text, fallback_text, fallback_track)
-            if reply:
-                if device_id:
-                    remember_child_turn(device_id, message, reply)
-                return reply, track, "gemini"
-        except Exception as exc:
-            log.warning("Gemini text request failed; trying secondary provider (%s)", type(exc).__name__)
-    if OPENAI_API_KEY:
-        try:
-            raw = await openai_chat_text(prompt, stage="child_reply", max_tokens=140)
-            reply, track = parse_ai_json(raw, fallback_text, fallback_track)
-            if device_id:
-                remember_child_turn(device_id, message, reply)
-            return reply, track, "openai_fallback"
-        except Exception as exc:
-            log.warning("OpenAI child reply fallback failed: %s", type(exc).__name__)
+            log.warning("SARA Brain chat failed (%s); using safe local fallback", type(exc).__name__)
     if device_id:
         remember_child_turn(device_id, message, fallback_text)
-    return fallback_text, fallback_track, "offline_fallback"
+    return fallback_text, fallback_track, "sara_brain_fallback"
 
 def _normalize_tts_wav(audio_bytes: bytes, provider: str) -> bytes:
     """Normalize provider audio to the ESP32 contract: WAV, 24 kHz, mono, signed 16-bit."""
@@ -842,15 +819,62 @@ async def _kokoro_speech_wav(text: str) -> bytes:
     return response.content
 
 
+async def _edge_speech_wav(text: str) -> bytes:
+    """Edge neural voice with bounded retries and a slow, natural child-friendly pace."""
+    voice = os.getenv("SARA_EDGE_VOICE", "en-IN-NeerjaNeural").strip()
+    rate = os.getenv("SARA_EDGE_RATE", "-20%").strip()
+    pitch = os.getenv("SARA_EDGE_PITCH", "+0Hz").strip()
+    last_error = None
+    for attempt in range(3):
+        try:
+            communicate = edge_tts.Communicate(text=text[:240], voice=voice, rate=rate, pitch=pitch)
+            mp3_buffer = bytearray()
+            async def collect_audio():
+                async for chunk in communicate.stream():
+                    if chunk.get("type") == "audio":
+                        mp3_buffer.extend(chunk.get("data", b""))
+            await asyncio.wait_for(collect_audio(), timeout=35)
+            if not mp3_buffer:
+                raise RuntimeError("Edge TTS returned no audio data")
+            decoded = miniaudio.decode(bytes(mp3_buffer),
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=1, sample_rate=24000)
+            pcm = decoded.samples
+            if not pcm:
+                raise RuntimeError("Edge TTS decoder returned empty PCM")
+            out = io.BytesIO()
+            with wave.open(out, "wb") as wav:
+                wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(24000)
+                wav.writeframes(pcm)
+            return out.getvalue()
+        except Exception as exc:
+            last_error = exc
+            log.warning("Edge TTS attempt %d/3 failed: %s", attempt + 1, type(exc).__name__)
+            if attempt < 2:
+                await asyncio.sleep(0.6 * (attempt + 1))
+    raise RuntimeError(f"Edge TTS failed after 3 attempts: {type(last_error).__name__}")
+
+
 async def generate_sara_speech(text: str) -> bytes:
-    """Generate 24 kHz mono PCM WAV using Kokoro, OpenAI, then Edge compatibility fallback."""
+    """Generate 24 kHz mono PCM WAV; prefer free Edge Neural TTS at 80% speed."""
     clean_text = " ".join(str(text).split())[:240]
     if not clean_text:
         raise ValueError("Speech text is empty")
-
     started_at = asyncio.get_running_loop().time()
     failures = []
-
+    try:
+        log.info("TTS provider started: provider=edge voice=%s rate=%s pitch=%s chars=%d",
+                 os.getenv("SARA_EDGE_VOICE", "en-IN-NeerjaNeural"),
+                 os.getenv("SARA_EDGE_RATE", "-20%"),
+                 os.getenv("SARA_EDGE_PITCH", "+0Hz"), len(clean_text))
+        wav_bytes = await _edge_speech_wav(clean_text)
+        log.info("TTS provider succeeded: provider=edge wav_bytes=%d elapsed_ms=%.0f rate=%s",
+                 len(wav_bytes), (asyncio.get_running_loop().time() - started_at) * 1000,
+                 os.getenv("SARA_EDGE_RATE", "-20%"))
+        return wav_bytes
+    except Exception as exc:
+        failures.append("edge:" + type(exc).__name__)
+        log.exception("Edge TTS failed after retries; trying configured fallbacks")
     if KOKORO_TTS_URL:
         try:
             log.info("TTS provider started: provider=kokoro voice=%s model=%s chars=%d",
@@ -862,8 +886,7 @@ async def generate_sara_speech(text: str) -> bytes:
             return wav_bytes
         except Exception as exc:
             failures.append("kokoro:" + type(exc).__name__)
-            log.exception("Kokoro TTS failed; trying next configured provider")
-
+            log.exception("Kokoro TTS fallback failed")
     if OPENAI_API_KEY:
         try:
             log.info("TTS provider started: provider=openai model=%s voice=%s chars=%d",
@@ -875,47 +898,13 @@ async def generate_sara_speech(text: str) -> bytes:
             return wav_bytes
         except Exception as exc:
             failures.append("openai:" + type(exc).__name__)
-            log.exception("OpenAI TTS failed; trying Edge compatibility fallback")
+            log.exception("OpenAI TTS fallback failed")
+    raise RuntimeError("All SARA TTS providers failed (" + ", ".join(failures) + ")")
 
-    voice = os.getenv("SARA_EDGE_VOICE", "en-IN-KavyaNeural").strip()
-    default_edge_rate = f"{round((SARA_TTS_SPEED - 1.0) * 100):+d}%"
-    rate = os.getenv("SARA_EDGE_RATE", default_edge_rate).strip()
-    pitch = os.getenv("SARA_EDGE_PITCH", "+2Hz").strip()
-    try:
-        log.info("TTS provider started: provider=edge voice=%s chars=%d", voice, len(clean_text))
-        communicate = edge_tts.Communicate(text=clean_text, voice=voice, rate=rate, pitch=pitch)
-        mp3_buffer = bytearray()
-        async for chunk in communicate.stream():
-            if chunk.get("type") == "audio":
-                mp3_buffer.extend(chunk.get("data", b""))
-        if not mp3_buffer:
-            raise RuntimeError("Edge TTS returned no audio data")
-        decoded = miniaudio.decode(
-            bytes(mp3_buffer),
-            output_format=miniaudio.SampleFormat.SIGNED16,
-            nchannels=1,
-            sample_rate=24000,
-        )
-        pcm = decoded.samples
-        if not pcm:
-            raise RuntimeError("Edge TTS decoding returned empty PCM")
-        wav_buffer = io.BytesIO()
-        with wave.open(wav_buffer, "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(24000)
-            wav_file.writeframes(pcm)
-        wav_bytes = wav_buffer.getvalue()
-        log.info("TTS provider succeeded: provider=edge wav_bytes=%d elapsed_ms=%.0f",
-                 len(wav_bytes), (asyncio.get_running_loop().time() - started_at) * 1000)
-        return wav_bytes
-    except Exception as exc:
-        failures.append("edge:" + type(exc).__name__)
-        log.exception("Edge TTS failed")
-        raise RuntimeError("All configured SARA TTS providers failed (" + ", ".join(failures) + ")") from exc
+
 
 async def understand_audio(wav_bytes: bytes):
-    """Understand one validated child utterance with SARA Whisper, Gemini, then OpenAI STT fallback."""
+    """Transcribe mono PCM WAV using SARA-owned local faster-whisper only."""
     fallback_text = "I couldn't hear that clearly. Please try saying it again."
     if len(wav_bytes) < 1000 or len(wav_bytes) > MAX_VOICE_WAV_BYTES:
         log.warning("Voice WAV rejected: bytes=%d allowed=1000..%d",
@@ -925,70 +914,32 @@ async def understand_audio(wav_bytes: bytes):
         with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
             channels, sample_width = wav.getnchannels(), wav.getsampwidth()
             sample_rate, frame_count = wav.getframerate(), wav.getnframes()
-            if channels != 1 or sample_width != 2:
-                log.warning("Voice WAV format rejected: channels=%d sample_width=%d", channels, sample_width)
+            if channels != 1 or sample_width != 2 or sample_rate not in (8000, 16000):
+                log.warning("Voice WAV format rejected: channels=%d width=%d rate=%d",
+                            channels, sample_width, sample_rate)
                 return "", fallback_text, TRACKS["retry"], "invalid_wav"
-            if sample_rate != 8000:
-                log.warning("Voice WAV sample rate rejected: %d", sample_rate)
-                return "", fallback_text, TRACKS["retry"], "unsupported_rate"
-            if frame_count < 3000:
-                log.warning("Voice WAV too short: frames=%d duration_ms=%.1f",
-                            frame_count, frame_count * 1000 / sample_rate)
+            if frame_count < sample_rate // 2:
+                log.warning("Voice WAV too short: frames=%d rate=%d", frame_count, sample_rate)
                 return "", fallback_text, TRACKS["retry"], "audio_too_short"
-            log.info("Voice understanding request: wav_bytes=%d duration_ms=%.0f sample_rate=%d",
+            log.info("Voice understanding request: wav_bytes=%d duration_ms=%.0f sample_rate=%d provider=sara_whisper",
                      len(wav_bytes), frame_count * 1000 / sample_rate, sample_rate)
     except (wave.Error, EOFError) as exc:
         log.warning("Voice WAV could not be decoded: %s", type(exc).__name__)
         return "", fallback_text, TRACKS["retry"], "invalid_wav"
-
-    prompt = """Listen to this short recording from a child.
-First identify the spoken words, then respond as Sara, a gentle routine companion for children aged 5 to 8.
-Use simple, warm English. Keep the reply under 20 words.
-Never ask for private information. If the child sounds unsafe or asks for help, advise them to find a trusted adult immediately.
-Choose one local MP3 track: 1 welcome, 2 reminder, 3 celebration,
-5 water, 6 study, 7 encouragement, 8 retry, 32 SOS.
-Return ONLY JSON in this exact shape:
-{"transcript":"what the child said","reply":"Sara's short answer","track":7}
-If speech is unclear, transcript should be "" and use track 8."""
-    if sara_brain_transcribe is not None and os.getenv("SARA_BRAIN_URL", "").strip():
-        try:
-            transcript = (await sara_brain_transcribe(wav_bytes) or "").strip()[:300]
-            if transcript:
-                log.info("STT provider succeeded: provider=sara_brain_whisper chars=%d", len(transcript))
-                return transcript, fallback_text, TRACKS["retry"], "sara_brain_whisper"
-            log.warning("SARA Brain Whisper returned an empty transcript; falling through to secondary STT")
-        except Exception as exc:
-            log.warning("SARA Brain Whisper failed; trying configured provider (%s)", type(exc).__name__)
-    if GEMINI_API_KEY and genai is not None and types is not None:
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY)
-            audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
-            result = await gemini_generate_content_with_retry(
-                client, stage="audio_understanding", model=GEMINI_MODEL,
-                max_attempts=2, initial_delay=0.25,
-                contents=[prompt, audio_part],
-            )
-            raw = (result.text or "").strip()
-            if raw.startswith("```"):
-                raw = raw.replace("```json", "").replace("```", "").strip()
-            data = json.loads(raw)
-            transcript = str(data.get("transcript", ""))[:300]
-            reply = str(data.get("reply", fallback_text))[:240]
-            track = int(data.get("track", TRACKS["retry"]))
-            if track not in set(range(1, 9)) | {32}:
-                track = TRACKS["retry"]
-            if transcript:
-                return transcript, reply or fallback_text, track, "gemini_audio"
-            log.warning("Gemini audio understanding returned no transcript; trying secondary STT")
-        except Exception as exc:
-            log.warning("Gemini audio understanding failed; trying secondary STT (%s)", type(exc).__name__)
-    if OPENAI_API_KEY:
-        try:
-            transcript = await openai_transcribe_audio(wav_bytes)
-            return transcript, fallback_text, TRACKS["retry"], "openai_transcription_fallback"
-        except Exception as exc:
-            log.warning("OpenAI transcription fallback failed: %s", type(exc).__name__)
-    return "", fallback_text, TRACKS["retry"], "all_voice_providers_failed"
+    if sara_brain_transcribe is None:
+        log.error("SARA local Whisper client is unavailable")
+        return "", fallback_text, TRACKS["retry"], "sara_whisper_unavailable"
+    try:
+        transcript = (await asyncio.wait_for(sara_brain_transcribe(wav_bytes), timeout=45) or "").strip()[:300]
+        if transcript:
+            log.info("STT provider succeeded: provider=sara_local_whisper chars=%d", len(transcript))
+            return transcript, fallback_text, TRACKS["retry"], "sara_local_whisper"
+        log.warning("SARA local Whisper returned an empty transcript")
+    except asyncio.TimeoutError:
+        log.error("SARA local Whisper exceeded the 45-second voice-turn budget")
+    except Exception as exc:
+        log.exception("SARA local Whisper failed: %s", type(exc).__name__)
+    return "", fallback_text, TRACKS["retry"], "sara_whisper_failed"
 
 async def handle_child_transcript(device_id: str, transcript: str):
     """Route an intentional child utterance to chat, learning, or a voluntary mood check-in."""
@@ -2456,12 +2407,7 @@ async def process_pcm_utterance(ws: WebSocket, device_id: str, pcm: bytearray, s
     with wave.open(wav_io, "wb") as out:
         out.setnchannels(1); out.setsampwidth(2); out.setframerate(sample_rate); out.writeframes(bytes(pcm))
     wav_bytes = wav_io.getvalue()
-    # Existing recognizer expects 8 kHz. 16 kHz callers should currently send 8 kHz
-    # until a proper resampler is enabled; reject rather than mislabel audio.
-    if sample_rate != 8000:
-        log.warning("Voice PCM rejected by recognizer: sample_rate=%d", sample_rate)
-        await ws.send_json({"type": "voice_error", "message": "Current speech recognizer requires 8000 Hz mono PCM."})
-        return
+    # Keep the original 16 kHz microphone samples for better Whisper accuracy.
     stage_started = asyncio.get_running_loop().time()
     transcript, fallback_text, fallback_track, mode = await understand_audio(wav_bytes)
     log.info("Voice stage completed: stage=understanding elapsed_ms=%.0f mode=%s transcript=%s",
@@ -2591,26 +2537,12 @@ async def sara_live_ws(ws: WebSocket, device_id: str):
                                         "message": "I couldn't hear enough. Please try again."})
                     continue
                 try:
-                    source_wav = io.BytesIO()
-                    with wave.open(source_wav, "wb") as wav:
-                        wav.setnchannels(1)
-                        wav.setsampwidth(2)
-                        wav.setframerate(16000)
-                        wav.writeframes(pcm_16k)
-                    decoded = await asyncio.to_thread(
-                        miniaudio.decode,
-                        source_wav.getvalue(),
-                        output_format=miniaudio.SampleFormat.SIGNED16,
-                        nchannels=1,
-                        sample_rate=8000,
+                    log.info(
+                        "SARA Brain voice turn received: input_bytes=%d sample_rate=16000 duration_ms=%.0f",
+                        len(pcm_16k), len(pcm_16k) * 1000 / (16000 * 2),
                     )
-                    pcm_8k = bytearray(decoded.samples)
-                    if not pcm_8k:
-                        raise RuntimeError("Audio resampling returned empty PCM")
-                    log.info("SARA Brain voice turn received: input_bytes=%d resampled_bytes=%d",
-                             len(pcm_16k), len(pcm_8k))
                     await asyncio.wait_for(
-                        process_pcm_utterance(ws, device_id, pcm_8k, 8000),
+                        process_pcm_utterance(ws, device_id, bytearray(pcm_16k), 16000),
                         timeout=VOICE_PROCESSING_TIMEOUT_SECONDS,
                     )
                 except asyncio.TimeoutError:
