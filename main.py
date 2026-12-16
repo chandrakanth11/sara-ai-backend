@@ -54,6 +54,8 @@ OPENAI_CHAT_MODEL = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip()
 OPENAI_STT_MODEL = os.getenv("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe").strip()
 OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts").strip()
 OPENAI_TTS_VOICE = os.getenv("OPENAI_TTS_VOICE", "coral").strip()
+# Default SARA speech pace: 85% of normal, adjustable through Render environment.
+SARA_TTS_SPEED = max(0.5, min(1.25, float(os.getenv("SARA_TTS_SPEED", "0.85"))))
 KOKORO_TTS_URL = os.getenv("KOKORO_TTS_URL", "").strip()
 KOKORO_TTS_API_KEY = os.getenv("KOKORO_TTS_API_KEY", "").strip()
 KOKORO_TTS_MODEL = os.getenv("KOKORO_TTS_MODEL", "kokoro").strip()
@@ -218,8 +220,9 @@ async def openai_speech_wav(text: str) -> bytes:
     payload = {
         "model": OPENAI_TTS_MODEL,
         "voice": OPENAI_TTS_VOICE,
-        "input": "Speak warmly and gently, with clear English and a moderate pace: " + text[:240],
+        "input": "Speak warmly and gently, with clear English, a calm natural rhythm, and short pauses between sentences: " + text[:240],
         "response_format": "wav",
+        "speed": SARA_TTS_SPEED,
     }
     headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
@@ -828,6 +831,7 @@ async def _kokoro_speech_wav(text: str) -> bytes:
         "voice": KOKORO_TTS_VOICE,
         "input": text[:240],
         "response_format": "wav",
+        "speed": SARA_TTS_SPEED,
     }
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
         response = await client.post(KOKORO_TTS_URL, headers=headers, json=payload)
@@ -873,7 +877,8 @@ async def generate_sara_speech(text: str) -> bytes:
             log.exception("OpenAI TTS failed; trying Edge compatibility fallback")
 
     voice = os.getenv("SARA_EDGE_VOICE", "en-IN-KavyaNeural").strip()
-    rate = os.getenv("SARA_EDGE_RATE", "-5%").strip()
+    default_edge_rate = f"{round((SARA_TTS_SPEED - 1.0) * 100):+d}%"
+    rate = os.getenv("SARA_EDGE_RATE", default_edge_rate).strip()
     pitch = os.getenv("SARA_EDGE_PITCH", "+2Hz").strip()
     try:
         log.info("TTS provider started: provider=edge voice=%s chars=%d", voice, len(clean_text))
