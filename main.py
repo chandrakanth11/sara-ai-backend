@@ -96,6 +96,8 @@ child_conversations: dict[str, dict[str, Any]] = {}
 CHILD_CONTEXT_TURNS = 6
 CHILD_CONTEXT_TTL_SECONDS = 600
 client_lock = asyncio.Lock()
+# Provider failure cooldowns; keep repeated TTS outages from stalling every turn.
+tts_provider_cooldowns: dict[str, float] = {}
 scheduler_task = None
 notification_task = None
 # Per-connection PCM buffers for the chunked voice transport.
