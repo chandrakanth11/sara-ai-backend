@@ -11,6 +11,7 @@ import os
 import threading
 import time
 import wave
+from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
@@ -42,6 +43,8 @@ async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
     if not SARA_BRAIN_URL:
         raise RuntimeError("SARA_BRAIN_URL is not configured")
 
+    endpoint_host = urlsplit(SARA_BRAIN_URL).hostname or "invalid-host"
+    log.info("SARA Brain request starting: host=%s api_name=%s", endpoint_host, SARA_BRAIN_API_NAME)
     payload = {"data": [str(prompt)[:5000], []]}
     timeout = httpx.Timeout(120.0, connect=20.0)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
@@ -50,6 +53,9 @@ async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
             headers={**_headers(), "Content-Type": "application/json"},
             json=payload,
         )
+        if start.is_error:
+            log.error("SARA Brain queue request failed: http_status=%d host=%s api_name=%s",
+                      start.status_code, endpoint_host, SARA_BRAIN_API_NAME)
         start.raise_for_status()
         event_id = str(start.json().get("event_id") or "").strip()
         if not event_id:
@@ -58,6 +64,9 @@ async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
             f"{SARA_BRAIN_URL}/gradio_api/call/{SARA_BRAIN_API_NAME}/{event_id}",
             headers={**_headers(), "Accept": "text/event-stream"},
         )
+        if result.is_error:
+            log.error("SARA Brain result request failed: http_status=%d host=%s api_name=%s",
+                      result.status_code, endpoint_host, SARA_BRAIN_API_NAME)
         result.raise_for_status()
 
     completed_data = None
@@ -76,7 +85,10 @@ async def sara_brain_chat(prompt: str, max_tokens: int = 140) -> str:
         except json.JSONDecodeError:
             continue
         if current_event == "error":
-            raise RuntimeError("SARA Brain Gradio inference failed")
+            error_kind = type(parsed).__name__
+            log.error("SARA Brain Gradio inference returned error event: payload_type=%s host=%s",
+                      error_kind, endpoint_host)
+            raise RuntimeError("SARA Brain Gradio inference returned an error event")
         if current_event == "complete":
             completed_data = parsed
 
@@ -156,41 +168,65 @@ def _wav_to_16khz_float32(wav_bytes: bytes) -> np.ndarray:
 
 
 def _transcribe_sync(wav_bytes: bytes) -> str:
-    """Run Whisper on an in-memory PCM WAV; no audio is written to disk."""
+    """Run Whisper on PCM WAV; retry without VAD when VAD rejects the whole utterance."""
     started = time.monotonic()
     audio = _wav_to_16khz_float32(wav_bytes)
     if audio.size < 1600:
         return ""
+
+    def collect_segments(model, use_vad: bool):
+        options = {
+            "language": "en",
+            "beam_size": 2,
+            "best_of": 1,
+            "temperature": 0.0,
+            "condition_on_previous_text": False,
+            "vad_filter": use_vad,
+            "no_speech_threshold": 0.65 if use_vad else 0.80,
+            "log_prob_threshold": -1.0 if use_vad else -1.5,
+            "compression_ratio_threshold": 2.4,
+            "word_timestamps": False,
+        }
+        if use_vad:
+            options["vad_parameters"] = {
+                "threshold": 0.35,
+                "min_speech_duration_ms": 120,
+                "min_silence_duration_ms": 350,
+                "speech_pad_ms": 250,
+            }
+        segments, info = model.transcribe(audio, **options)
+        accepted = []
+        for segment in segments:
+            text = (segment.text or "").strip()
+            no_speech = float(getattr(segment, "no_speech_prob", 0.0) or 0.0)
+            avg_logprob = float(getattr(segment, "avg_logprob", 0.0) or 0.0)
+            if text and no_speech < 0.80 and avg_logprob > -1.5:
+                accepted.append(text)
+        return " ".join(accepted).strip(), info
+
     with _whisper_inference_lock:
         model = _get_whisper_model()
-        # Reject long low-level room-noise sections that cause repeated
-        # hallucinated phrases in tiny.en on quiet wearable microphone audio.
-        segments, info = model.transcribe(
-            audio,
-            language="en",
-            beam_size=2,
-            best_of=1,
-            temperature=0.0,
-            condition_on_previous_text=False,
-            vad_filter=True,
-            vad_parameters={
-                "threshold": 0.45,
-                "min_speech_duration_ms": 180,
-                "min_silence_duration_ms": 350,
-                "speech_pad_ms": 180,
-            },
-            no_speech_threshold=0.65,
-            log_prob_threshold=-1.0,
-            compression_ratio_threshold=2.4,
-            word_timestamps=False,
-        )
-        transcript = " ".join(segment.text.strip() for segment in segments).strip()
+        transcript, info = collect_segments(model, True)
+        pass_name = "vad"
+        if not transcript:
+            # Wearable mic levels can be quiet or noisy; do one bounded no-VAD
+            # pass rather than discarding every word when Silero rejects the clip.
+            log.warning(
+                "SARA Whisper VAD returned no speech; retrying once without VAD "
+                "(duration_ms=%.0f rms=%.4f)",
+                audio.size * 1000 / 16000,
+                float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0,
+            )
+            transcript, info = collect_segments(model, False)
+            pass_name = "no_vad_fallback"
+
     transcript = " ".join(transcript.split())[:300]
     log.info(
-        "SARA Whisper completed: model=%s language=%s duration_ms=%.0f "
+        "SARA Whisper completed: model=%s language=%s pass=%s duration_ms=%.0f "
         "elapsed_ms=%.0f transcript=%s",
         SARA_STT_MODEL,
         getattr(info, "language", "en"),
+        pass_name,
         audio.size * 1000 / 16000,
         (time.monotonic() - started) * 1000,
         bool(transcript),
