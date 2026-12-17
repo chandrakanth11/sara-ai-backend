@@ -96,8 +96,6 @@ child_conversations: dict[str, dict[str, Any]] = {}
 CHILD_CONTEXT_TURNS = 6
 CHILD_CONTEXT_TTL_SECONDS = 600
 client_lock = asyncio.Lock()
-# Provider circuit breakers prevent repeating known-bad network calls on every child turn.
-tts_provider_cooldowns: dict[str, float] = {}
 scheduler_task = None
 notification_task = None
 # Per-connection PCM buffers for the chunked voice transport.
@@ -858,16 +856,10 @@ async def _edge_speech_wav(text: str) -> bytes:
 
 
 async def generate_sara_speech(text: str) -> bytes:
-    """Generate the device contract: mono 24 kHz signed-16 WAV.
-
-    Kokoro is SARA's preferred voice. Edge Neural TTS is the network fallback.
-    OpenAI TTS is opt-in only because this deployment previously exhausted its quota.
-    Provider cooldowns avoid repeatedly calling endpoints that have just failed.
-    """
+    """Generate mono 24 kHz PCM WAV with bounded provider failover."""
     clean_text = " ".join(str(text).split())[:240]
     if not clean_text:
         raise ValueError("Speech text is empty")
-
     loop = asyncio.get_running_loop()
     now = loop.time()
     providers = []
@@ -876,37 +868,1455 @@ async def generate_sara_speech(text: str) -> bytes:
     providers.append(("edge", _edge_speech_wav, 60))
     if os.getenv("SARA_ENABLE_OPENAI_TTS", "false").strip().lower() in {"1", "true", "yes", "on"}:
         providers.append(("openai", openai_speech_wav, 600))
-
     failures = []
     for name, synthesize, cooldown_seconds in providers:
         retry_after = tts_provider_cooldowns.get(name, 0.0)
         if retry_after > now:
-            log.warning("TTS provider skipped during cooldown: provider=%s remaining_seconds=%.0f",
-                        name, retry_after - now)
+            log.warning("TTS provider skipped during cooldown: provider=%s remaining_seconds=%.0f", name, retry_after-now)
             failures.append(name + ":cooldown")
             continue
         started = loop.time()
         try:
             log.info("TTS provider started: provider=%s chars=%d", name, len(clean_text))
-            raw_audio = await synthesize(clean_text)
-            # Normalize every provider to the ESP32's fixed 24 kHz mono PCM16 contract.
-            wav_bytes = await asyncio.to_thread(_normalize_tts_wav, raw_audio, name)
+            raw = await synthesize(clean_text)
+            wav_bytes = await asyncio.to_thread(_normalize_tts_wav, raw, name)
             with wave.open(io.BytesIO(wav_bytes), "rb") as check:
-                if (check.getnchannels(), check.getsampwidth(), check.getframerate()) != (1, 2, 24000):
-                    raise RuntimeError("TTS normalization did not produce mono PCM16 at 24 kHz")
-                if check.getnframes() <= 0:
-                    raise RuntimeError("TTS provider returned an empty WAV")
+                if (check.getnchannels(), check.getsampwidth(), check.getframerate()) != (1, 2, 24000) or check.getnframes() <= 0:
+                    raise RuntimeError("TTS audio does not match mono PCM16 24 kHz contract")
             tts_provider_cooldowns.pop(name, None)
-            log.info("TTS provider succeeded: provider=%s wav_bytes=%d elapsed_ms=%.0f",
-                     name, len(wav_bytes), (loop.time() - started) * 1000)
+            log.info("TTS provider succeeded: provider=%s wav_bytes=%d elapsed_ms=%.0f", name, len(wav_bytes), (loop.time()-started)*1000)
             return wav_bytes
         except Exception as exc:
             tts_provider_cooldowns[name] = loop.time() + cooldown_seconds
             failures.append(name + ":" + type(exc).__name__)
-            log.exception("TTS provider failed; cooling down provider=%s for %ds",
-                          name, cooldown_seconds)
-
+            log.exception("TTS provider failed; cooldown provider=%s seconds=%d", name, cooldown_seconds)
     raise RuntimeError("All enabled SARA TTS providers failed (" + ", ".join(failures) + ")")
+
+async def understand_audio(wav_bytes: bytes):
+    """Transcribe mono PCM WAV using SARA-owned local faster-whisper only."""
+    fallback_text = "I couldn't hear that clearly. Please try saying it again."
+    if len(wav_bytes) < 1000 or len(wav_bytes) > MAX_VOICE_WAV_BYTES:
+        log.warning("Voice WAV rejected: bytes=%d allowed=1000..%d",
+                    len(wav_bytes), MAX_VOICE_WAV_BYTES)
+        return "", fallback_text, TRACKS["retry"], "invalid_audio"
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+            channels, sample_width = wav.getnchannels(), wav.getsampwidth()
+            sample_rate, frame_count = wav.getframerate(), wav.getnframes()
+            if channels != 1 or sample_width != 2 or sample_rate not in (8000, 16000):
+                log.warning("Voice WAV format rejected: channels=%d width=%d rate=%d",
+                            channels, sample_width, sample_rate)
+                return "", fallback_text, TRACKS["retry"], "invalid_wav"
+            if frame_count < sample_rate // 2:
+                log.warning("Voice WAV too short: frames=%d rate=%d", frame_count, sample_rate)
+                return "", fallback_text, TRACKS["retry"], "audio_too_short"
+            log.info("Voice understanding request: wav_bytes=%d duration_ms=%.0f sample_rate=%d provider=sara_whisper",
+                     len(wav_bytes), frame_count * 1000 / sample_rate, sample_rate)
+    except (wave.Error, EOFError) as exc:
+        log.warning("Voice WAV could not be decoded: %s", type(exc).__name__)
+        return "", fallback_text, TRACKS["retry"], "invalid_wav"
+    if sara_brain_transcribe is None:
+        log.error("SARA local Whisper client is unavailable")
+        return "", fallback_text, TRACKS["retry"], "sara_whisper_unavailable"
+    try:
+        transcript = (await asyncio.wait_for(sara_brain_transcribe(wav_bytes), timeout=65) or "").strip()[:300]
+        if transcript:
+            log.info("STT provider succeeded: provider=sara_local_whisper chars=%d", len(transcript))
+            return transcript, fallback_text, TRACKS["retry"], "sara_local_whisper"
+        log.warning("SARA local Whisper returned an empty transcript")
+    except asyncio.TimeoutError:
+        log.error("SARA local Whisper exceeded the 45-second voice-turn budget")
+    except Exception as exc:
+        log.exception("SARA local Whisper failed: %s", type(exc).__name__)
+    return "", fallback_text, TRACKS["retry"], "sara_whisper_failed"
+
+async def handle_child_transcript(device_id: str, transcript: str):
+    """Route an intentional child utterance to chat, learning, or a voluntary mood check-in."""
+    clean = " ".join(str(transcript or "").lower().strip().split())[:300]
+    settings = companion_settings(device_id)
+    mood_match = re.search(r"(?:mood check[ -]?in|check[ -]?in|i feel)\s+(happy|sad|tired|worried|angry)\b", clean)
+    if mood_match:
+        mood = mood_match.group(1)
+        if not settings["mood_enabled"]:
+            return "Mood check-ins are paused by your parent. You can talk to a trusted grown-up anytime.", TRACKS["retry"], "parent_control"
+        with db() as con:
+            con.execute("INSERT INTO mood_checkins(device_id,mood,created_at) VALUES(?,?,?)",
+                        (device_id, mood, datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        responses = {
+            "happy": "I am glad you are feeling happy! Would you like to learn or play?",
+            "sad": "I am sorry you feel sad. Would you like to talk to a trusted grown-up?",
+            "tired": "It is okay to feel tired. Tell a grown-up if you need a rest.",
+            "worried": "You are not alone. Please share your worry with a trusted grown-up.",
+            "angry": "Big feelings happen. Take a slow breath and talk to a trusted grown-up.",
+        }
+        log_event(device_id, "mood_checkin", mood)
+        return responses[mood], TRACKS["encouragement"], "mood_checkin"
+
+    learning_intents = [
+        (("maths", "math", "counting", "addition", "subtraction"), "maths"),
+        (("english", "spelling", "phonics", "words"), "english"),
+        (("general knowledge", "science fact", "learn about animals"), "general_knowledge"),
+        (("story", "tell me a story", "bedtime story"), "story"),
+        (("quiz", "quiz me", "ask me a question"), "quiz"),
+    ]
+    selected_activity = None
+    if any(x in clean for x in ("learn", "lesson", "teach me", "quiz", "story")):
+        for terms, activity in learning_intents:
+            if any(term in clean for term in terms):
+                selected_activity = activity
+                break
+        if not selected_activity and "quiz" in clean:
+            selected_activity = "quiz"
+    if selected_activity:
+        if not settings["learning_enabled"]:
+            return "Learning time is paused by your parent. We can try again later.", TRACKS["retry"], "parent_control"
+        level = "challenge" if "challenge" in clean else ("medium" if "medium" in clean else "easy")
+        reply, track, mode = await make_learning_reply(selected_activity, level, clean)
+        with db() as con:
+            con.execute("INSERT INTO learning_activity(device_id,activity,level,outcome,created_at) VALUES(?,?,?,'started',?)",
+                        (device_id, selected_activity, level, datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        return reply, track, mode
+
+    if not settings["conversation_enabled"]:
+        return "Your parent has paused chat time. We can try again later.", TRACKS["retry"], "parent_control"
+    reply, track, mode = await make_ai_reply(transcript or "Hello Sara", device_id=device_id)
+    # Never persist the raw transcript or recording.
+    log_event(device_id, "companion_chat", f"response_mode={mode}")
+    return reply, track, mode
+
+async def _deliver_sara_text(device_id: str, reply: str, source: str, **extra):
+    payload = {"type": "sara_text", "text": str(reply)[:240], "source": source, **extra}
+    async with client_lock:
+        ws = clients.get(device_id)
+    if not ws:
+        with db() as con:
+            con.execute("INSERT INTO pending(device_id,payload,created_at) VALUES(?,?,?)",
+                        (device_id, json.dumps(payload, ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
+            con.commit()
+        return False
+    await ws.send_json(payload)
+    log_event(device_id, "voice_output_text", f"source={source}")
+    if has_tts_provider():
+        try:
+            await send_pcm_stream(ws, device_id, reply, source)
+        except Exception as exc:
+            log.warning("Sara audio response failed: %s", type(exc).__name__)
+            await ws.send_json({"type": "voice_text_fallback", "text": str(reply)[:240]})
+    return True
+
+
+async def send_voice_response(device_id: str, reply: str, track: int, source: str, **extra):
+    """Deliver generated speech over the authenticated WebSocket; no DFPlayer tracks."""
+    return await _deliver_sara_text(device_id, reply, source, track=track, **extra)
+
+
+async def send_sara_action(device_id: str, reply: str, track: int, source: str, **extra):
+    """Compatibility wrapper for routines; audio is generated, never a local MP3."""
+    return await _deliver_sara_text(device_id, reply, source, track=track, **extra)
+
+
+async def respond_to_device_event(device_id: str, event: str, detail: str = ""):
+    if event == "start":
+        # START is the push-to-talk trigger; do not speak over the child's recording.
+        log_event(device_id, "listening_started", detail or "Push-to-talk started")
+        return
+    elif event == "done":
+        # Every physical press is visible in history, even if no routine is active.
+        log_event(device_id, "done_button", detail or "DONE button pressed")
+        return
+    elif event == "sos":
+        reply, track, mode = "I heard you. Please go to a trusted grown-up now.", TRACKS["sos"], "safety"
+    else:
+        reply, track, mode = await make_ai_reply(detail or event)
+    await send_voice_response(device_id, reply, track, "device_event", event=event, mode=mode)
+    log_event(device_id, event, detail or reply)
+
+
+async def scheduler_loop():
+    while True:
+        try:
+            current = now_local()
+            date_key = current.date().isoformat()
+            minute_key = current.strftime("%H:%M")
+            weekday = current.weekday()
+            # Close unfinished occurrences 15 minutes after their due time.
+            cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+            missed_at = datetime.now(timezone.utc).isoformat()
+            with db() as con:
+                expired = con.execute(
+                    """UPDATE routine_runs SET status='missed', missed_at=?
+                       WHERE status IN ('due','queued','delivered') AND created_at<=?""",
+                    (missed_at, cutoff),
+                )
+                if expired.rowcount:
+                    missed_rows = con.execute(
+                        "SELECT device_id,title,routine_id,id FROM routine_runs WHERE status='missed' AND missed_at=?",
+                        (missed_at,),
+                    ).fetchall()
+                    for missed in missed_rows:
+                        log_event(missed['device_id'], 'routine_missed',
+                                  f"{missed['title']} | routine_id={missed['routine_id']} | run_id={missed['id']} | 15-minute DONE window expired")
+                con.commit()
+                routines = con.execute(
+                    "SELECT * FROM routines WHERE enabled=1 AND at_time=?", (minute_key,)
+                ).fetchall()
+            for routine in routines:
+                if weekday not in json.loads(routine["days"]):
+                    continue
+                target_device = (
+                    routine["device_id"]
+                    if "device_id" in routine.keys() and routine["device_id"]
+                    else DEVICE_ID
+                )
+                now_utc = datetime.now(timezone.utc).isoformat()
+                with db() as con:
+                    fired = con.execute(
+                        "INSERT OR IGNORE INTO fired(routine_id,fire_date) VALUES(?,?)",
+                        (routine["id"], date_key),
+                    )
+                    if fired.rowcount != 1:
+                        con.rollback()
+                        continue
+                    run = con.execute(
+                        """INSERT OR IGNORE INTO routine_runs
+                           (routine_id,device_id,scheduled_date,title,prompt,track,status,created_at)
+                           VALUES(?,?,?,?,?,?,'due',?)""",
+                        (routine["id"], target_device, date_key, routine["title"],
+                         routine["prompt"], int(routine["track"]), now_utc),
+                    )
+                    if run.rowcount != 1:
+                        con.rollback()
+                        continue
+                    run_id = int(run.lastrowid)
+                    con.commit()
+
+                delivered = await send_sara_action(
+                    target_device, routine["prompt"], int(routine["track"]), "schedule",
+                    routine_id=int(routine["id"]), run_id=run_id,
+                    scheduled_date=date_key, routine_title=routine["title"],
+                    status="reminder",
+                )
+                with db() as con:
+                    con.execute(
+                        """UPDATE routine_runs SET status=?, delivered_at=?
+                           WHERE id=? AND status='due'""",
+                        ("delivered" if delivered else "queued", now_utc if delivered else None, run_id),
+                    )
+                    con.commit()
+                log_event(
+                    target_device, "routine_due",
+                    f"{routine['title']} | routine_id={routine['id']} | run_id={run_id} | IST {minute_key}",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Scheduler error")
+        await asyncio.sleep(5)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global scheduler_task, notification_task
+    init_db()
+    ensure_guardian_tables()
+    ensure_sara_developer_db()
+    scheduler_task = asyncio.create_task(scheduler_loop())
+    notification_task = asyncio.create_task(notification_retry_loop())
+    yield
+    for task in (scheduler_task, notification_task):
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
+app = FastAPI(title="Sara AI", version="4.4.0", lifespan=lifespan)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=500)
+    device_id: str = DEVICE_ID
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=240)
+
+
+class CompanionSettingsRequest(BaseModel):
+    conversation_enabled: bool = True
+    learning_enabled: bool = True
+    mood_enabled: bool = True
+
+
+class RoutineRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    prompt: str = Field(min_length=1, max_length=240)
+    track: int = Field(ge=1, le=99)
+    days: list[int] = Field(default_factory=lambda: list(range(7)))
+    enabled: bool = True
+
+
+
+# ========================= SARA DEVELOPER API =========================
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+SARA_KEY_PEPPER = os.getenv("SARA_KEY_PEPPER", "").strip()
+SARA_JWT_SECRET = os.getenv("SARA_JWT_SECRET", "").strip()
+SARA_API_KEY_PREFIX = os.getenv("SARA_API_KEY_PREFIX", "sk_sara_").strip() or "sk_sara_"
+SARA_JWT_TTL_SECONDS = 24 * 60 * 60
+SARA_API_RATE_PER_MINUTE = 60
+
+
+@contextmanager
+def sara_pg():
+    if not DATABASE_URL:
+        raise HTTPException(503, "SARA developer database is not configured. Set DATABASE_URL in Render.")
+    database_url = DATABASE_URL
+    if database_url.startswith("postgres://"):
+        database_url = "postgresql://" + database_url[len("postgres://"):]
+    with psycopg.connect(database_url, row_factory=dict_row) as con:
+        yield con
+
+
+def ensure_sara_developer_db():
+    if not DATABASE_URL:
+        log.warning("SARA Developer API database is not configured; developer endpoints will return 503")
+        return
+    with sara_pg() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS sara_developers (
+                id BIGSERIAL PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS sara_api_keys (
+                id BIGSERIAL PRIMARY KEY,
+                developer_id BIGINT NOT NULL REFERENCES sara_developers(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                key_prefix TEXT NOT NULL,
+                key_hash TEXT NOT NULL UNIQUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_used_at TIMESTAMPTZ,
+                revoked_at TIMESTAMPTZ
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS sara_api_usage (
+                id BIGSERIAL PRIMARY KEY,
+                developer_id BIGINT NOT NULL REFERENCES sara_developers(id) ON DELETE CASCADE,
+                api_key_id BIGINT NOT NULL REFERENCES sara_api_keys(id) ON DELETE CASCADE,
+                endpoint TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                input_chars INTEGER NOT NULL DEFAULT 0,
+                output_chars INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_sara_keys_developer ON sara_api_keys(developer_id, created_at DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_sara_usage_developer_date ON sara_api_usage(developer_id, created_at DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_sara_usage_key_date ON sara_api_usage(api_key_id, created_at DESC)")
+
+
+def _sara_b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _sara_password_hash(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 310000)
+    return "pbkdf2_sha256$310000$" + _sara_b64(salt) + "$" + _sara_b64(digest)
+
+
+def _sara_password_verify(password: str, stored: str) -> bool:
+    try:
+        algorithm, rounds, salt_text, digest_text = stored.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_text + "=" * (-len(salt_text) % 4))
+        expected = base64.urlsafe_b64decode(digest_text + "=" * (-len(digest_text) % 4))
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(rounds))
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def _sara_issue_session(developer_id: int, email: str) -> str:
+    if not SARA_JWT_SECRET:
+        raise HTTPException(503, "SARA_JWT_SECRET is not configured on the server")
+    now = int(datetime.now(timezone.utc).timestamp())
+    header = _sara_b64(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload = _sara_b64(json.dumps({
+        "sub": str(developer_id), "email": email, "iat": now,
+        "exp": now + SARA_JWT_TTL_SECONDS, "iss": "sara-ai"
+    }, separators=(",", ":")).encode())
+    signing_input = header + "." + payload
+    signature = _sara_b64(hmac.new(SARA_JWT_SECRET.encode(), signing_input.encode(), hashlib.sha256).digest())
+    return signing_input + "." + signature
+
+
+def _sara_read_session(token: str) -> dict:
+    if not SARA_JWT_SECRET:
+        raise HTTPException(503, "SARA_JWT_SECRET is not configured on the server")
+    try:
+        header, payload, signature = token.split(".")
+        signing_input = header + "." + payload
+        expected = _sara_b64(hmac.new(SARA_JWT_SECRET.encode(), signing_input.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError("bad signature")
+        decoded = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        claims = json.loads(decoded)
+        if claims.get("iss") != "sara-ai" or int(claims.get("exp", 0)) <= int(datetime.now(timezone.utc).timestamp()):
+            raise ValueError("expired")
+        return claims
+    except Exception:
+        raise HTTPException(401, "Developer session is invalid or expired")
+
+
+def require_sara_developer(request: Request) -> dict:
+    authorization = request.headers.get("authorization", "")
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(401, "Developer login required")
+    claims = _sara_read_session(token)
+    try:
+        developer_id = int(claims["sub"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(401, "Developer session is invalid")
+    with sara_pg() as con:
+        developer = con.execute(
+            "SELECT id,email,display_name,created_at FROM sara_developers WHERE id=%s",
+            (developer_id,)
+        ).fetchone()
+    if not developer:
+        raise HTTPException(401, "Developer account no longer exists")
+    return dict(developer)
+
+
+def _sara_key_hash(raw_key: str) -> str:
+    if not SARA_KEY_PEPPER:
+        raise HTTPException(503, "SARA_KEY_PEPPER is not configured on the server")
+    return hmac.new(SARA_KEY_PEPPER.encode(), raw_key.encode(), hashlib.sha256).hexdigest()
+
+
+def require_sara_api_key(request: Request) -> dict:
+    authorization = request.headers.get("authorization", "")
+    scheme, _, bearer = authorization.partition(" ")
+    raw_key = request.headers.get("x-sara-api-key", "").strip()
+    if not raw_key and scheme.lower() == "bearer":
+        raw_key = bearer.strip()
+    if not raw_key:
+        raise HTTPException(401, "Provide your SARA API key using Authorization: Bearer or X-Sara-API-Key")
+    key_hash = _sara_key_hash(raw_key)
+    with sara_pg() as con:
+        row = con.execute("""
+            SELECT k.id AS key_id, k.developer_id, k.label, d.email
+            FROM sara_api_keys k JOIN sara_developers d ON d.id=k.developer_id
+            WHERE k.key_hash=%s AND k.revoked_at IS NULL
+        """, (key_hash,)).fetchone()
+        if row:
+            con.execute("UPDATE sara_api_keys SET last_used_at=NOW() WHERE id=%s", (row["key_id"],))
+    if not row:
+        raise HTTPException(401, "SARA API key is invalid or has been revoked")
+    return dict(row)
+
+
+class SaraDeveloperRegister(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    display_name: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=12, max_length=128)
+
+
+class SaraDeveloperLogin(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class SaraKeyCreate(BaseModel):
+    label: str = Field(default="Default key", min_length=1, max_length=60)
+
+
+class SaraPublicChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=500)
+
+
+@app.post("/api/v1/developers/register")
+def sara_developer_register(body: SaraDeveloperRegister):
+    email = body.email.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(422, "Enter a valid email address")
+    if not SARA_JWT_SECRET:
+        raise HTTPException(503, "Developer registration is not configured yet")
+    display_name = body.display_name.strip()
+    if not display_name:
+        raise HTTPException(422, "Display name cannot be empty")
+    try:
+        with sara_pg() as con:
+            developer = con.execute("""
+                INSERT INTO sara_developers(email,display_name,password_hash)
+                VALUES(%s,%s,%s)
+                RETURNING id,email,display_name,created_at
+            """, (email, display_name, _sara_password_hash(body.password))).fetchone()
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(409, "An account with this email already exists")
+    return {
+        "developer": dict(developer),
+        "access_token": _sara_issue_session(int(developer["id"]), email),
+        "token_type": "bearer",
+        "expires_in": SARA_JWT_TTL_SECONDS
+    }
+
+
+@app.post("/api/v1/developers/login")
+def sara_developer_login(body: SaraDeveloperLogin):
+    email = body.email.strip().lower()
+    with sara_pg() as con:
+        developer = con.execute(
+            "SELECT id,email,display_name,password_hash,created_at FROM sara_developers WHERE email=%s",
+            (email,)
+        ).fetchone()
+    if not developer or not _sara_password_verify(body.password, developer["password_hash"]):
+        raise HTTPException(401, "Email or password is incorrect")
+    return {
+        "developer": {
+            "id": developer["id"], "email": developer["email"],
+            "display_name": developer["display_name"], "created_at": developer["created_at"]
+        },
+        "access_token": _sara_issue_session(int(developer["id"]), email),
+        "token_type": "bearer",
+        "expires_in": SARA_JWT_TTL_SECONDS
+    }
+
+
+@app.post("/api/v1/keys")
+def sara_create_api_key(body: SaraKeyCreate, request: Request):
+    developer = require_sara_developer(request)
+    if not SARA_KEY_PEPPER:
+        raise HTTPException(503, "SARA_KEY_PEPPER is not configured on the server")
+    raw_key = SARA_API_KEY_PREFIX + secrets.token_urlsafe(32)
+    prefix = raw_key[:min(len(raw_key), 18)]
+    with sara_pg() as con:
+        active = con.execute(
+            "SELECT COUNT(*) AS total FROM sara_api_keys WHERE developer_id=%s AND revoked_at IS NULL",
+            (developer["id"],)
+        ).fetchone()["total"]
+        if int(active) >= 10:
+            raise HTTPException(429, "A developer account can have at most 10 active API keys")
+        key = con.execute("""
+            INSERT INTO sara_api_keys(developer_id,label,key_prefix,key_hash)
+            VALUES(%s,%s,%s,%s) RETURNING id,created_at
+        """, (developer["id"], body.label.strip() or "Default key", prefix, _sara_key_hash(raw_key))).fetchone()
+    return {
+        "id": key["id"], "name": body.label.strip() or "Default key",
+        "api_key": raw_key, "key_prefix": prefix,
+        "created_at": key["created_at"],
+        "warning": "Copy this key now. It will not be shown again."
+    }
+
+
+@app.get("/api/v1/keys")
+def sara_list_api_keys(request: Request):
+    developer = require_sara_developer(request)
+    with sara_pg() as con:
+        rows = con.execute("""
+            SELECT id,label,key_prefix,created_at,last_used_at,revoked_at
+            FROM sara_api_keys WHERE developer_id=%s ORDER BY created_at DESC
+        """, (developer["id"],)).fetchall()
+    return {"keys": [dict(row) for row in rows]}
+
+
+@app.post("/api/v1/keys/{key_id}/revoke")
+def sara_revoke_api_key(key_id: int, request: Request):
+    developer = require_sara_developer(request)
+    with sara_pg() as con:
+        result = con.execute("""
+            UPDATE sara_api_keys SET revoked_at=NOW()
+            WHERE id=%s AND developer_id=%s AND revoked_at IS NULL
+        """, (key_id, developer["id"]))
+        if result.rowcount != 1:
+            raise HTTPException(404, "Active API key not found")
+    return {"revoked": True, "key_id": key_id}
+
+
+@app.get("/api/v1/usage")
+def sara_developer_usage(request: Request):
+    developer = require_sara_developer(request)
+    with sara_pg() as con:
+        summary = con.execute("""
+            SELECT COUNT(*) AS requests,
+                   COALESCE(SUM(input_chars),0) AS input_chars,
+                   COALESCE(SUM(output_chars),0) AS output_chars
+            FROM sara_api_usage
+            WHERE developer_id=%s AND created_at >= NOW() - INTERVAL '30 days'
+        """, (developer["id"],)).fetchone()
+    return {"period": "last_30_days", **dict(summary)}
+
+
+@app.get("/api/v1/models")
+def sara_developer_models(request: Request):
+    require_sara_api_key(request)
+    return {"object": "list", "data": [{
+        "id": "sara-1", "object": "model", "owned_by": "sara-ai",
+        "description": "SARA AI conversational model endpoint"
+    }]}
+
+
+@app.post("/api/v1/chat/completions")
+async def sara_developer_chat(body: SaraPublicChatRequest, request: Request):
+    api_key = require_sara_api_key(request)
+    with sara_pg() as con:
+        recent = con.execute("""
+            SELECT COUNT(*) AS total FROM sara_api_usage
+            WHERE api_key_id=%s AND created_at >= NOW() - INTERVAL '1 minute'
+        """, (api_key["key_id"],)).fetchone()["total"]
+    if int(recent) >= SARA_API_RATE_PER_MINUTE:
+        raise HTTPException(429, "SARA API rate limit exceeded. Try again in a minute.")
+    reply, _, mode = await make_ai_reply(body.message.strip())
+    with sara_pg() as con:
+        con.execute("""
+            INSERT INTO sara_api_usage(developer_id,api_key_id,endpoint,status_code,input_chars,output_chars)
+            VALUES(%s,%s,%s,%s,%s,%s)
+        """, (api_key["developer_id"], api_key["key_id"], "/api/v1/chat/completions",
+              200, len(body.message), len(reply)))
+    return {
+        "id": "chatcmpl-" + uuid.uuid4().hex,
+        "object": "chat.completion",
+        "created": int(datetime.now(timezone.utc).timestamp()),
+        "model": "sara-1",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": reply},
+            "finish_reason": "stop"
+        }],
+        "provider_mode": mode,
+        "usage": {
+            "prompt_tokens": max(1, len(body.message) // 4),
+            "completion_tokens": max(1, len(reply) // 4),
+            "total_tokens": max(2, (len(body.message) + len(reply)) // 4)
+        }
+    }
+# ======================= END SARA DEVELOPER API =======================
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "Sara AI", "version": "4.4.0"}
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "index.html")
+    if not os.path.exists(path):
+        return HTMLResponse("<h1>Sara AI backend is running</h1>")
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+@app.get("/voice", response_class=HTMLResponse)
+def voice_home():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "voice.html")
+    if not os.path.exists(path):
+        raise HTTPException(404, "SARA voice interface not found")
+    with open(path, encoding="utf-8") as f:
+        return HTMLResponse(f.read(), headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
+
+
+@app.get("/parent", response_class=HTMLResponse)
+def parent_home():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "parent.html")
+    if not os.path.exists(path):
+        raise HTTPException(404, "Parent portal page not found")
+    with open(path, encoding="utf-8") as f:
+        return HTMLResponse(f.read(), headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
+
+
+@app.get("/api/v1/config")
+def config():
+    return {
+        "device_id": DEVICE_ID,
+        "websocket_path": f"/ws/voice/{DEVICE_ID}",
+        "ai_enabled": bool((os.getenv("SARA_BRAIN_URL", "").strip()) or (GEMINI_API_KEY and genai is not None) or OPENAI_API_KEY),
+        "ai_provider": "SARA Brain (optional) with configured Gemini/OpenAI fallbacks",
+        "audio_input": "8kHz mono PCM WAV over authenticated WebSocket",
+        "audio_output": "24 kHz mono PCM generated by Microsoft Edge TTS and streamed over the authenticated WebSocket",
+        "tts_enabled": has_tts_provider(),
+        "tts_provider": "Kokoro-82M when configured, otherwise Microsoft Edge TTS",
+        "tts_model": "kokoro-or-edge-tts",
+        "tts_voice": KOKORO_TTS_VOICE if KOKORO_TTS_URL else os.getenv("SARA_EDGE_VOICE", "en-IN-KavyaNeural").strip(),
+        "timezone": str(TIMEZONE),
+        "track_map": TRACKS,
+        "parent_safety": {
+            "gps_sharing": "periodic_and_sos",
+            "sos_channels": ["sms", "whatsapp"],
+            "parent_dashboard_token_configured": bool(PARENT_DASHBOARD_TOKEN),
+            "device_auth_configured": bool(DEVICE_AUTH_TOKEN),
+            "notification_provider_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM and notification_recipients(DEVICE_ID)),
+        },
+    }
+
+
+@app.get("/api/v1/status/{device_id}")
+def status(device_id: str):
+    with db() as con:
+        row = con.execute(
+            "SELECT created_at FROM events WHERE device_id=? ORDER BY id DESC LIMIT 1",
+            (device_id,),
+        ).fetchone()
+    return {
+        "device_id": device_id, "connected": device_id in clients,
+        "last_seen": row["created_at"] if row else None, "timezone": str(TIMEZONE),
+    }
+
+
+@app.get("/api/v1/routines")
+def get_routines(request: Request):
+    _require_admin(request)
+    with db() as con:
+        rows = con.execute("SELECT * FROM routines ORDER BY at_time,id").fetchall()
+    return [{
+        "id": r["id"], "title": r["title"], "time": r["at_time"],
+        "prompt": r["prompt"], "track": r["track"],
+        "days": json.loads(r["days"]), "enabled": bool(r["enabled"]),
+    } for r in rows]
+
+
+@app.post("/api/v1/routines")
+def create_routine(req: RoutineRequest, request: Request):
+    _require_admin(request)
+    if any(day not in range(7) for day in req.days):
+        raise HTTPException(400, "Days must use 0=Monday through 6=Sunday")
+    with db() as con:
+        cur = con.execute(
+            """INSERT INTO routines(title,at_time,prompt,track,days,enabled,created_at)
+            VALUES(?,?,?,?,?,?,?)""",
+            (req.title, req.time, req.prompt, req.track, json.dumps(req.days),
+             int(req.enabled), datetime.now(timezone.utc).isoformat()),
+        )
+        con.commit()
+        routine_id = cur.lastrowid
+    return {"ok": True, "id": routine_id}
+
+
+@app.put("/api/v1/routines/{routine_id}")
+def update_routine(routine_id: int, req: RoutineRequest, request: Request):
+    _require_admin(request)
+    if any(day not in range(7) for day in req.days):
+        raise HTTPException(400, "Days must use 0=Monday through 6=Sunday")
+    with db() as con:
+        cur = con.execute(
+            """UPDATE routines SET title=?,at_time=?,prompt=?,track=?,days=?,enabled=?
+            WHERE id=?""",
+            (req.title, req.time, req.prompt, req.track, json.dumps(req.days),
+             int(req.enabled), routine_id),
+        )
+        con.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Routine not found")
+    return {"ok": True}
+
+
+@app.delete("/api/v1/routines/{routine_id}")
+def delete_routine(routine_id: int, request: Request):
+    _require_admin(request)
+    with db() as con:
+        cur = con.execute("DELETE FROM routines WHERE id=?", (routine_id,))
+        con.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Routine not found")
+    return {"ok": True}
+
+
+@app.get("/api/v1/events")
+def get_events(request: Request, limit: int = 30):
+    _require_admin(request)
+    limit = max(1, min(limit, 100))
+    with db() as con:
+        rows = con.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+
+@app.get("/api/v1/parent/safety")
+def parent_safety(request: Request):
+    _require_admin(request)
+    location = current_location(DEVICE_ID)
+    with db() as con:
+        alerts = con.execute("SELECT alert_id,device_id,detail,latitude,longitude,location_available,location_is_last_known,created_at FROM sos_alerts ORDER BY created_at DESC LIMIT 20").fetchall()
+        notices = con.execute("SELECT alert_id,channel,recipient,status,attempts,last_error,provider_sid,updated_at FROM notifications ORDER BY id DESC LIMIT 40").fetchall()
+    return {
+        "device_id": DEVICE_ID,
+        "connected": DEVICE_ID in clients,
+        "location": location,
+        "sos_alerts": [dict(r) for r in alerts],
+        "notifications": [dict(r) for r in notices],
+        "notification_setup": {
+            "parent_numbers_configured": bool(notification_recipients(DEVICE_ID)),
+            "twilio_sms_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM),
+            "twilio_whatsapp_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_FROM),
+        },
+    }
+
+
+@app.get("/api/v1/parent/location/history")
+def parent_location_history(request: Request, limit: int = 100):
+    _require_admin(request)
+    limit = max(1, min(limit, 500))
+    with db() as con:
+        rows = con.execute("SELECT latitude,longitude,satellites,gps_time,updated_at FROM location_history WHERE device_id=? ORDER BY id DESC LIMIT ?", (DEVICE_ID, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/v1/parent/notifications/test")
+async def parent_notification_test(request: Request):
+    _require_admin(request)
+    recipients = notification_recipients(DEVICE_ID)
+    if not recipients:
+        raise HTTPException(503, "Add a parent mobile number in the Parent Portal or set PARENT_PHONE_NUMBERS")
+    test_id = f"test-{int(datetime.now(timezone.utc).timestamp())}"
+    now = datetime.now(timezone.utc).isoformat()
+    body = "SARA AI TEST MESSAGE\nParent safety notifications are configured. This is a test, not an emergency."
+    with db() as con:
+        for recipient in recipients:
+            con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
+                         (test_id, DEVICE_ID, "sms", recipient, body, now, now))
+        con.commit()
+        ids = [r["id"] for r in con.execute("SELECT id FROM notifications WHERE alert_id=?", (test_id,)).fetchall()]
+    for notification_id in ids:
+        await attempt_notification(int(notification_id))
+    return {"ok": True, "message": "Test notification queued; check delivery status below."}
+
+
+
+@app.get("/api/v1/parent/devices/{device_id}/companion/settings")
+def parent_companion_settings(device_id: str, request: Request):
+    _parent_owns(request, device_id)
+    return companion_settings(device_id)
+
+
+@app.put("/api/v1/parent/devices/{device_id}/companion/settings")
+def parent_update_companion_settings(device_id: str, req: CompanionSettingsRequest, request: Request):
+    _parent_owns(request, device_id)
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as con:
+        con.execute("""INSERT INTO companion_settings(device_id,conversation_enabled,learning_enabled,mood_enabled,updated_at)
+            VALUES(?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET
+            conversation_enabled=excluded.conversation_enabled,
+            learning_enabled=excluded.learning_enabled,
+            mood_enabled=excluded.mood_enabled, updated_at=excluded.updated_at""",
+            (device_id, int(req.conversation_enabled), int(req.learning_enabled), int(req.mood_enabled), now))
+        con.commit()
+    return companion_settings(device_id)
+
+
+@app.get("/api/v1/parent/devices/{device_id}/companion/moods")
+def parent_companion_moods(device_id: str, request: Request, limit: int = 30):
+    _parent_owns(request, device_id)
+    with db() as con:
+        rows = con.execute("SELECT mood,created_at FROM mood_checkins WHERE device_id=? ORDER BY id DESC LIMIT ?",
+                           (device_id, max(1, min(limit, 100)))).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/parent/devices/{device_id}/companion/learning")
+def parent_companion_learning(device_id: str, request: Request, limit: int = 30):
+    _parent_owns(request, device_id)
+    with db() as con:
+        rows = con.execute("SELECT activity,level,outcome,created_at FROM learning_activity WHERE device_id=? ORDER BY id DESC LIMIT ?",
+                           (device_id, max(1, min(limit, 100)))).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/v1/companion/learning")
+async def companion_learning(req: dict, x_device_token: str | None = Header(default=None)):
+    if not DEVICE_AUTH_TOKEN or not x_device_token or not secrets.compare_digest(x_device_token, DEVICE_AUTH_TOKEN):
+        raise HTTPException(401, "Device authorization required")
+    device_id = str(req.get("device_id") or DEVICE_ID)[:100]
+    settings = companion_settings(device_id)
+    if not settings["learning_enabled"]:
+        raise HTTPException(403, "Learning assistant is disabled by the parent")
+    activity = str(req.get("activity", "quiz")).lower()
+    level = str(req.get("level", "easy")).lower()
+    if activity not in LEARNING_ACTIVITIES or level not in LEARNING_LEVELS:
+        raise HTTPException(400, "Unsupported learning activity or level")
+    reply, track, mode = await make_learning_reply(activity, level, str(req.get("question", "")))
+    delivered = await send_voice_response(device_id, reply, track, "learning", activity=activity, level=level, mode=mode)
+    with db() as con:
+        con.execute("INSERT INTO learning_activity(device_id,activity,level,outcome,created_at) VALUES(?,?,?,'started',?)",
+                    (device_id, activity, level, datetime.now(timezone.utc).isoformat()))
+        con.commit()
+    return {"reply": reply, "track": track, "mode": mode, "device_connected": delivered}
+
+
+@app.post("/api/v1/chat")
+async def chat(req: ChatRequest):
+    reply, track, mode = await make_ai_reply(req.message)
+    delivered = await send_voice_response(req.device_id, reply, track, "dashboard_chat", mode=mode)
+    log_event(req.device_id, "dashboard_chat", req.message)
+    return {
+        "device_id": req.device_id, "reply": reply, "track": track, "mode": mode,
+        "device_command_queued_or_sent": True, "device_connected": delivered,
+    }
+
+
+@app.post("/api/v1/tts/test")
+async def test_sara_tts(
+    req: TTSRequest,
+    request: Request,
+):
+    """Phase 2 test: return Gemini-generated speech as WAV for PC playback."""
+    _require_admin(request)
+    try:
+        audio = await generate_sara_speech(req.text)
+        return StreamingResponse(
+            io.BytesIO(audio),
+            media_type="audio/wav",
+            headers={"Content-Disposition": 'inline; filename="sara_test.wav"'},
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("Sara TTS generation failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"TTS generation failed: {type(exc).__name__}",
+        ) from exc
+
+
+
+
+# ---------------------------------------------------------------------------
+# SARA GUARDIAN parent accounts, admin pairing and portal API compatibility
+# ---------------------------------------------------------------------------
+ADMIN_COOKIE = "sara_admin_session"
+PARENT_COOKIE = "sara_parent_session"
+SESSION_TTL_SECONDS = 60 * 60 * 24 * 7
+
+
+def ensure_guardian_tables():
+    with db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS guardian_parents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '',
+            phone_number TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)""")
+        parent_columns = {row[1] for row in con.execute("PRAGMA table_info(guardian_parents)").fetchall()}
+        if "phone_number" not in parent_columns:
+            con.execute("ALTER TABLE guardian_parents ADD COLUMN phone_number TEXT NOT NULL DEFAULT ''")
+        con.execute("""CREATE TABLE IF NOT EXISTS guardian_sessions (
+            token_hash TEXT PRIMARY KEY, role TEXT NOT NULL, parent_id INTEGER,
+            expires_at TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS guardian_devices (
+            device_id TEXT PRIMARY KEY, parent_id INTEGER, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS guardian_pairing_codes (
+            code_hash TEXT PRIMARY KEY, device_id TEXT NOT NULL, expires_at TEXT NOT NULL,
+            used_at TEXT, created_at TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS device_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
+            level TEXT NOT NULL DEFAULT 'INFO', message TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        con.commit()
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _hash_secret(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _password_hash(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 210000)
+    return salt.hex() + "$" + digest.hex()
+
+
+def _password_ok(password: str, stored: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored.split("$", 1)
+        check = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 210000)
+        return secrets.compare_digest(check.hex(), digest_hex)
+    except Exception:
+        return False
+
+
+def _new_session(role: str, parent_id: int | None = None) -> str:
+    raw = secrets.token_urlsafe(36)
+    now = _utcnow()
+    with db() as con:
+        con.execute("INSERT INTO guardian_sessions(token_hash,role,parent_id,expires_at,created_at) VALUES(?,?,?,?,?)",
+                    (_hash_secret(raw), role, parent_id,
+                     (now + __import__("datetime").timedelta(seconds=SESSION_TTL_SECONDS)).isoformat(),
+                     now.isoformat()))
+        con.commit()
+    return raw
+
+
+def _session(request: Request, role: str | None = None):
+    if role == "admin":
+        raw = request.cookies.get(ADMIN_COOKIE)
+    elif role == "parent":
+        raw = request.cookies.get(PARENT_COOKIE)
+    else:
+        raw = request.cookies.get(ADMIN_COOKIE) or request.cookies.get(PARENT_COOKIE)
+    if not raw:
+        return None
+    with db() as con:
+        row = con.execute("SELECT * FROM guardian_sessions WHERE token_hash=?", (_hash_secret(raw),)).fetchone()
+    if not row or datetime.fromisoformat(row["expires_at"]) <= _utcnow():
+        return None
+    if role and row["role"] != role:
+        return None
+    return row
+
+
+def _require_admin(request: Request):
+    if not _session(request, "admin"):
+        raise HTTPException(401, "Admin session required")
+
+
+def _require_parent_account(request: Request):
+    row = _session(request, "parent")
+    if not row:
+        raise HTTPException(401, "Parent session required")
+    return row
+
+
+def _set_cookie(response: Response, name: str, token: str):
+    response.set_cookie(name, token, max_age=SESSION_TTL_SECONDS, httponly=True,
+                        secure=True, samesite="lax", path="/")
+
+
+@app.on_event("startup")
+def guardian_db_startup():
+    ensure_guardian_tables()
+
+
+@app.post("/api/v1/parent/login")
+def admin_parent_login(payload: dict, response: Response):
+    token = str(payload.get("token", ""))
+    if not PARENT_DASHBOARD_TOKEN:
+        raise HTTPException(503, "PARENT_DASHBOARD_TOKEN is not configured on Render")
+    if not secrets.compare_digest(token, PARENT_DASHBOARD_TOKEN):
+        raise HTTPException(401, "Invalid admin master token")
+    raw = _new_session("admin")
+    _set_cookie(response, ADMIN_COOKIE, raw)
+    return {"ok": True, "authenticated": True}
+
+
+@app.get("/api/v1/parent/session")
+def admin_parent_session(request: Request):
+    row = _session(request, "admin")
+    if row:
+        return {"authenticated": True}
+    return {"authenticated": False, "reason": "Admin session required"}
+
+
+@app.post("/api/v1/parent/logout")
+def admin_parent_logout(response: Response, request: Request):
+    raw = request.cookies.get(ADMIN_COOKIE)
+    if raw:
+        with db() as con:
+            con.execute("DELETE FROM guardian_sessions WHERE token_hash=?", (_hash_secret(raw),))
+            con.commit()
+    response.delete_cookie(ADMIN_COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/v1/parent/register")
+def parent_register(payload: dict):
+    username = str(payload.get("username", "")).strip().lower()
+    password = str(payload.get("password", ""))
+    display_name = str(payload.get("display_name", "")).strip()[:100]
+    phone_number = str(payload.get("phone_number", "")).strip()
+    if not re.fullmatch(r"\+[1-9]\d{7,14}", phone_number):
+        raise HTTPException(400, "Enter a mobile number in international format, e.g. +919876543210")
+    if not re.fullmatch(r"[a-z0-9_.-]{3,40}", username):
+        raise HTTPException(400, "Username must be 3–40 characters (letters, numbers, dot, underscore or hyphen)")
+    if len(password) < 8 or len(password) > 128:
+        raise HTTPException(400, "Password must be 8–128 characters")
+    try:
+        with db() as con:
+            con.execute("INSERT INTO guardian_parents(username,password_hash,display_name,phone_number,created_at) VALUES(?,?,?,?,?)",
+                        (username, _password_hash(password), display_name, phone_number, _utcnow().isoformat()))
+            con.commit()
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "That username is already registered")
+    return {"ok": True}
+
+
+@app.post("/api/v1/parent/account/login")
+def parent_account_login(payload: dict, response: Response):
+    username = str(payload.get("username", "")).strip().lower()
+    password = str(payload.get("password", ""))
+    with db() as con:
+        parent = con.execute("SELECT * FROM guardian_parents WHERE username=?", (username,)).fetchone()
+    if not parent or not _password_ok(password, parent["password_hash"]):
+        raise HTTPException(401, "Incorrect username or password")
+    raw = _new_session("parent", int(parent["id"]))
+    _set_cookie(response, PARENT_COOKIE, raw)
+    return {"ok": True}
+
+
+@app.get("/api/v1/parent/account/session")
+def parent_account_session(request: Request):
+    row = _session(request, "parent")
+    if not row:
+        return {"authenticated": False}
+    with db() as con:
+        p = con.execute("SELECT username,display_name,phone_number FROM guardian_parents WHERE id=?", (row["parent_id"],)).fetchone()
+    if not p:
+        return {"authenticated": False}
+    return {"authenticated": True, "username": p["username"], "display_name": p["display_name"], "phone_number": p["phone_number"]}
+
+
+@app.put("/api/v1/parent/account/phone")
+def parent_update_phone(payload: dict, request: Request):
+    parent = _require_parent_account(request)
+    phone = str(payload.get("phone_number", "")).strip()
+    if not re.fullmatch(r"\+[1-9]\d{7,14}", phone):
+        raise HTTPException(400, "Enter a mobile number in international format, e.g. +919876543210")
+    with db() as con:
+        con.execute("UPDATE guardian_parents SET phone_number=? WHERE id=?", (phone, parent["parent_id"]))
+        con.commit()
+    return {"ok": True, "phone_number": phone}
+
+
+@app.post("/api/v1/parent/account/logout")
+def parent_account_logout(response: Response, request: Request):
+    raw = request.cookies.get(PARENT_COOKIE)
+    if raw:
+        with db() as con:
+            con.execute("DELETE FROM guardian_sessions WHERE token_hash=?", (_hash_secret(raw),))
+            con.commit()
+    response.delete_cookie(PARENT_COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/v1/admin/pairing-codes")
+def admin_create_pairing_code(request: Request, device_id: str):
+    _require_admin(request)
+    device_id = device_id.strip()[:100]
+    if not device_id:
+        raise HTTPException(400, "device_id is required")
+    code = secrets.token_hex(3).upper()
+    now = _utcnow()
+    expires = now + __import__("datetime").timedelta(minutes=30)
+    with db() as con:
+        con.execute("INSERT INTO guardian_devices(device_id,created_at) VALUES(?,?) ON CONFLICT(device_id) DO NOTHING",
+                    (device_id, now.isoformat()))
+        con.execute("INSERT INTO guardian_pairing_codes(code_hash,device_id,expires_at,created_at) VALUES(?,?,?,?)",
+                    (_hash_secret(code), device_id, expires.isoformat(), now.isoformat()))
+        con.commit()
+    return {"device_id": device_id, "pairing_code": code, "expires_at": expires.isoformat()}
+
+
+@app.get("/api/v1/admin/parents")
+def admin_list_parents(request: Request):
+    _require_admin(request)
+    with db() as con:
+        rows = con.execute("""SELECT p.id,p.username,p.display_name,p.created_at,
+            COUNT(d.device_id) AS device_count FROM guardian_parents p
+            LEFT JOIN guardian_devices d ON d.parent_id=p.id GROUP BY p.id ORDER BY p.id DESC""").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/admin/overview")
+def admin_overview(request: Request):
+    _require_admin(request)
+    with db() as con:
+        rows = con.execute("""SELECT d.device_id,d.parent_id,p.username AS owner_username,d.created_at
+            FROM guardian_devices d LEFT JOIN guardian_parents p ON p.id=d.parent_id ORDER BY d.created_at DESC""").fetchall()
+    result = []
+    for r in rows:
+        loc = current_location(r["device_id"])
+        with db() as con:
+            count = con.execute("SELECT COUNT(*) FROM sos_alerts WHERE device_id=?", (r["device_id"],)).fetchone()[0]
+        result.append({"device_id": r["device_id"], "owner_username": r["owner_username"],
+                       "connected": r["device_id"] in clients, "sos_count": count, "location": loc})
+    if not result:
+        result.append({"device_id": DEVICE_ID, "owner_username": None, "connected": DEVICE_ID in clients,
+                       "sos_count": 0, "location": current_location(DEVICE_ID)})
+    return result
+
+
+@app.get("/api/v1/admin/devices/{device_id}/location")
+def admin_device_location(device_id: str, request: Request):
+    _require_admin(request)
+    return current_location(device_id)
+
+
+@app.post("/api/v1/parent/devices/pair")
+def parent_pair_device(payload: dict, request: Request):
+    parent = _require_parent_account(request)
+    code = str(payload.get("pairing_code", "")).strip().upper()
+    if not code:
+        raise HTTPException(400, "Pairing code is required")
+    with db() as con:
+        row = con.execute("SELECT * FROM guardian_pairing_codes WHERE code_hash=?", (_hash_secret(code),)).fetchone()
+        if not row or row["used_at"] or datetime.fromisoformat(row["expires_at"]) <= _utcnow():
+            raise HTTPException(400, "Pairing code is invalid, expired or already used")
+        con.execute("UPDATE guardian_pairing_codes SET used_at=? WHERE code_hash=?", (_utcnow().isoformat(), _hash_secret(code)))
+        con.execute("UPDATE guardian_devices SET parent_id=? WHERE device_id=?", (parent["parent_id"], row["device_id"]))
+        con.commit()
+    return {"ok": True, "device_id": row["device_id"], "message": "Wearable linked successfully."}
+
+
+@app.get("/api/v1/parent/devices")
+def parent_devices(request: Request):
+    parent = _require_parent_account(request)
+    with db() as con:
+        rows = con.execute("SELECT device_id FROM guardian_devices WHERE parent_id=? ORDER BY created_at DESC",
+                           (parent["parent_id"],)).fetchall()
+    result=[]
+    for r in rows:
+        did=r["device_id"]
+        with db() as con:
+            last=con.execute("SELECT created_at FROM events WHERE device_id=? ORDER BY id DESC LIMIT 1",(did,)).fetchone()
+            sos=con.execute("SELECT COUNT(*) FROM sos_alerts WHERE device_id=?",(did,)).fetchone()[0]
+        result.append({"device_id":did,"connected":did in clients,"last_seen":last["created_at"] if last else None,"sos_count":sos})
+    return result
+
+
+def _parent_owns(request: Request, device_id: str):
+    parent=_require_parent_account(request)
+    with db() as con:
+        row=con.execute("SELECT 1 FROM guardian_devices WHERE device_id=? AND parent_id=?",(device_id,parent["parent_id"])).fetchone()
+    if not row: raise HTTPException(403,"This wearable is not linked to your parent account")
+
+
+@app.get("/api/v1/parent/devices/{device_id}/location")
+def parent_device_location(device_id: str, request: Request):
+    _parent_owns(request,device_id)
+    return current_location(device_id)
+
+
+@app.get("/api/v1/parent/devices/{device_id}/notification-status")
+def parent_notification_status(device_id: str, request: Request):
+    _parent_owns(request, device_id)
+    recipients = notification_recipients(device_id)
+    with db() as con:
+        rows = con.execute("""SELECT channel,recipient,status,attempts,last_error,provider_sid,updated_at
+            FROM notifications WHERE device_id=? ORDER BY id DESC LIMIT 20""", (device_id,)).fetchall()
+    return {
+        "parent_phone_configured": bool(recipients),
+        "twilio_sms_configured": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_SMS_FROM),
+        "recipient_count": len(recipients),
+        "notifications": [dict(r) for r in rows],
+    }
+
+
+@app.post("/api/v1/parent/devices/{device_id}/notifications/test")
+async def parent_test_notification(device_id: str, request: Request):
+    _parent_owns(request, device_id)
+    recipients = notification_recipients(device_id)
+    if not recipients:
+        raise HTTPException(503, "Save a parent mobile number in the Parent Portal first")
+    test_id = f"test-{device_id}-{secrets.token_hex(6)}"
+    now = _utcnow().isoformat()
+    body = "SARA AI TEST SMS\nParent SOS notifications are configured. This is a test, not an emergency."
+    with db() as con:
+        for recipient in recipients:
+            con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
+                         (test_id, device_id, "sms", recipient, body, now, now))
+        con.commit()
+        ids = [r["id"] for r in con.execute("SELECT id FROM notifications WHERE alert_id=?", (test_id,)).fetchall()]
+    for notification_id in ids:
+        await attempt_notification(int(notification_id))
+    with db() as con:
+        result = [dict(r) for r in con.execute("SELECT channel,recipient,status,last_error,provider_sid FROM notifications WHERE alert_id=?", (test_id,)).fetchall()]
+    return {"ok": True, "notifications": result}
+
+
+@app.get("/api/v1/parent/devices/{device_id}/sos")
+def parent_device_sos(device_id: str, request: Request, limit: int = 30):
+    _parent_owns(request,device_id)
+    with db() as con:
+        rows=con.execute("SELECT detail,created_at,location_is_last_known FROM sos_alerts WHERE device_id=? ORDER BY created_at DESC LIMIT ?",
+                         (device_id,max(1,min(limit,100)))).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/parent/devices/{device_id}/activity")
+def parent_device_activity(device_id: str, request: Request, limit: int = 60):
+    _parent_owns(request,device_id)
+    with db() as con:
+        rows=con.execute("SELECT event,detail,created_at FROM events WHERE device_id=? ORDER BY id DESC LIMIT ?",
+                         (device_id,max(1,min(limit,200)))).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/v1/parent/devices/{device_id}/routine-runs")
+def parent_device_routine_runs(device_id: str, request: Request, limit: int = 50):
+    _parent_owns(request, device_id)
+    with db() as con:
+        rows = con.execute(
+            """SELECT id AS run_id,routine_id,scheduled_date,title,track,status,
+                      created_at,delivered_at,completed_at,missed_at
+               FROM routine_runs WHERE device_id=?
+               ORDER BY scheduled_date DESC,id DESC LIMIT ?""",
+            (device_id, max(1, min(limit, 100))),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/v1/parent/devices/{device_id}/history")
+def parent_device_full_history(device_id: str, request: Request, from_date: str | None = None,
+                               to_date: str | None = None, event: str | None = None,
+                               limit: int = 1000):
+    """Unified, parent-authorized history across events, GPS, SOS and routine runs."""
+    _parent_owns(request, device_id)
+    limit = max(1, min(limit, 5000))
+    start = (from_date + "T00:00:00") if from_date else None
+    end = (to_date + "T23:59:59") if to_date else None
+    records: list[dict[str, Any]] = []
+    with db() as con:
+        queries = [
+            ("event", "SELECT id,event AS kind,detail AS description,created_at FROM events WHERE device_id=?", (device_id,)),
+            ("gps", "SELECT id,'gps_location' AS kind,printf('lat=%.6f lon=%.6f satellites=%s',latitude,longitude,COALESCE(satellites,'?')) AS description,updated_at AS created_at FROM location_history WHERE device_id=?", (device_id,)),
+            ("sos", "SELECT alert_id AS id,'sos_alert' AS kind,detail AS description,created_at FROM sos_alerts WHERE device_id=?", (device_id,)),
+            ("routine", "SELECT id,'routine_'||status AS kind,title||' | routine_id='||routine_id||' | run_id='||id AS description,COALESCE(completed_at,missed_at,delivered_at,created_at) AS created_at FROM routine_runs WHERE device_id=?", (device_id,)),
+            ("mood", "SELECT id,'mood_checkin' AS kind,mood AS description,created_at FROM mood_checkins WHERE device_id=?", (device_id,)),
+            ("learning", "SELECT id,'learning_activity' AS kind,activity||' / '||level AS description,created_at FROM learning_activity WHERE device_id=?", (device_id,)),
+        ]
+        for _, sql, args in queries:
+            rows = con.execute(sql, args).fetchall()
+            for row in rows:
+                item = dict(row)
+                if start and str(item.get("created_at", "")) < start: continue
+                if end and str(item.get("created_at", "")) > end: continue
+                if event and event not in (item.get("kind", ""), item.get("kind", "").replace("routine_", "")): continue
+                item["device_id"] = device_id
+                records.append(item)
+    records.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return records[:limit]
+
+
+# Parent-owned routine manager. Every routine is scoped to a wearable linked to that parent.
+class ParentRoutineRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    prompt: str = Field(min_length=1, max_length=240)
+    track: int = Field(default=2, ge=1, le=99)
+    days: list[int] = Field(default_factory=lambda: list(range(7)))
+    enabled: bool = True
+
+
+def _validate_parent_routine(req: ParentRoutineRequest):
+    if not req.days or any(day not in range(7) for day in req.days):
+        raise HTTPException(400, "Select at least one valid weekday (0=Monday through 6=Sunday)")
+    if not req.title.strip() or not req.prompt.strip():
+        raise HTTPException(400, "Routine title and reminder message are required")
+
+
+def _parent_routine_device(request: Request, device_id: str):
+    _parent_owns(request, device_id)
+    return device_id
+
+
+def _routine_json(row):
+    return {"id": row["id"], "device_id": row["device_id"], "title": row["title"],
+            "time": row["at_time"], "prompt": row["prompt"], "track": row["track"],
+            "days": json.loads(row["days"]), "enabled": bool(row["enabled"]),
+            "created_at": row["created_at"]}
+
+
+@app.get("/api/v1/parent/devices/{device_id}/routines")
+def parent_list_routines(device_id: str, request: Request):
+    _parent_routine_device(request, device_id)
+    with db() as con:
+        rows = con.execute("SELECT * FROM routines WHERE parent_id=? AND device_id=? ORDER BY at_time,id",
+                           (_require_parent_account(request)["parent_id"], device_id)).fetchall()
+    return [_routine_json(row) for row in rows]
+
+
+@app.post("/api/v1/parent/devices/{device_id}/routines")
+def parent_create_routine(device_id: str, req: ParentRoutineRequest, request: Request):
+    _parent_routine_device(request, device_id)
+    _validate_parent_routine(req)
+    parent_id = _require_parent_account(request)["parent_id"]
+    with db() as con:
+        cur = con.execute("""INSERT INTO routines(title,at_time,prompt,track,days,enabled,created_at,parent_id,device_id)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (req.title.strip(), req.time, req.prompt.strip(), req.track, json.dumps(sorted(set(req.days))),
+             int(req.enabled), _utcnow().isoformat(), parent_id, device_id))
+        con.commit()
+        row = con.execute("SELECT * FROM routines WHERE id=?", (cur.lastrowid,)).fetchone()
+    return {"ok": True, "routine": _routine_json(row)}
+
+
+@app.post("/api/v1/parent/devices/{device_id}/routines/bulk")
+def parent_bulk_create_routines(device_id: str, payload: dict, request: Request):
+    _parent_routine_device(request, device_id)
+    parent_id = _require_parent_account(request)["parent_id"]
+    raw_items = payload.get("routines")
+    if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 50:
+        raise HTTPException(400, "Provide between 1 and 50 routines")
+    try:
+        items = [ParentRoutineRequest(**item) for item in raw_items]
+    except Exception as exc:
+        raise HTTPException(422, f"Invalid routine data: {str(exc)[:300]}")
+    for item in items:
+        _validate_parent_routine(item)
+    created = []
+    with db() as con:
+        for item in items:
+            cur = con.execute("""INSERT INTO routines(title,at_time,prompt,track,days,enabled,created_at,parent_id,device_id)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (item.title.strip(), item.time, item.prompt.strip(), item.track, json.dumps(sorted(set(item.days))),
+                 int(item.enabled), _utcnow().isoformat(), parent_id, device_id))
+            created.append(cur.lastrowid)
+        con.commit()
+        rows = con.execute("SELECT * FROM routines WHERE id IN (" + ",".join("?" for _ in created) + ") ORDER BY at_time,id", created).fetchall()
+    return {"ok": True, "created_count": len(rows), "routines": [_routine_json(row) for row in rows]}
+
+
+@app.put("/api/v1/parent/devices/{device_id}/routines/{routine_id}")
+def parent_update_routine(device_id: str, routine_id: int, req: ParentRoutineRequest, request: Request):
+    _parent_routine_device(request, device_id)
+    _validate_parent_routine(req)
+    parent_id = _require_parent_account(request)["parent_id"]
+    with db() as con:
+        cur = con.execute("""UPDATE routines SET title=?,at_time=?,prompt=?,track=?,days=?,enabled=?
+            WHERE id=? AND parent_id=? AND device_id=?""",
+            (req.title.strip(), req.time, req.prompt.strip(), req.track, json.dumps(sorted(set(req.days))),
+             int(req.enabled), routine_id, parent_id, device_id))
+        con.commit()
+        row = con.execute("SELECT * FROM routines WHERE id=? AND parent_id=? AND device_id=?",
+                          (routine_id, parent_id, device_id)).fetchone()
+    if not cur.rowcount or not row:
+        raise HTTPException(404, "Routine not found")
+    return {"ok": True, "routine": _routine_json(row)}
+
+
+@app.delete("/api/v1/parent/devices/{device_id}/routines/{routine_id}")
+def parent_delete_routine(device_id: str, routine_id: int, request: Request):
+    _parent_routine_device(request, device_id)
+    parent_id = _require_parent_account(request)["parent_id"]
+    with db() as con:
+        cur = con.execute("DELETE FROM routines WHERE id=? AND parent_id=? AND device_id=?",
+                          (routine_id, parent_id, device_id))
+        con.execute("DELETE FROM fired WHERE routine_id=?", (routine_id,))
+        con.commit()
+    if not cur.rowcount:
+        raise HTTPException(404, "Routine not found")
+    return {"ok": True}
+
+
+@app.get("/api/v1/device-logs")
+def device_logs(request: Request, limit: int = 100):
+    # This endpoint is consumed by the CEO/Admin dashboard, which authenticates
+    # with the HttpOnly admin session cookie rather than X-Parent-Token.
+    _require_admin(request)
+    with db() as con:
+        rows=con.execute("SELECT level,message,created_at FROM device_logs ORDER BY id DESC LIMIT ?",
+                         (max(1,min(limit,500)),)).fetchall()
+    return [dict(r) for r in rows]
+
 
 
 async def send_pcm_stream(ws: WebSocket, device_id: str, reply: str, source: str = "voice"):
