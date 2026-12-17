@@ -33,7 +33,7 @@ _whisper_inference_lock = threading.Lock()
 def _headers():
     headers = {"Accept": "application/json"}
     if SARA_BRAIN_API_KEY:
-        headers["X-HF-Authorization"] = f"Bearer {SARA_BRAIN_API_KEY}"
+        headers["Authorization"] = f"Bearer {SARA_BRAIN_API_KEY}"
     return headers
 
 
