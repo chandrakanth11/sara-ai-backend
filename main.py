@@ -574,7 +574,22 @@ async def create_sos_alert(device_id: str, data: dict[str, Any]):
         body = ("SARA AI SOS ALERT\nA child has pressed the SOS button.\n"
                 f"Device: {device_id}\nTime (UTC): {created}\n{place_text}\n"
                 "Please contact the child immediately. This is an automated device alert.")
-        recipients = notification_recipients(device_id)
+        # A device may explicitly request SMS and supply the parent number in its
+        # authenticated SOS packet. Validate E.164 before accepting it. If these
+        # fields are absent, retain the existing Parent Portal/admin recipient flow.
+        linked_recipients = notification_recipients(device_id)
+        sms_requested = data.get("send_sms") is True
+        supplied_phone = str(data.get("parent_phone") or "").strip()
+        valid_supplied_phone = bool(re.fullmatch(r"\\+[1-9]\\d{7,14}", supplied_phone))
+        if sms_requested:
+            if not valid_supplied_phone:
+                log.warning("SOS requested SMS but parent_phone is missing or invalid for device %s", device_id)
+                recipients = linked_recipients
+            else:
+                recipients = sorted(set(linked_recipients + [supplied_phone]))
+        else:
+            # Legacy firmware omits send_sms; preserve its current portal-based alerts.
+            recipients = [] if "send_sms" in data else linked_recipients
         with db() as con:
             for recipient in recipients:
                 con.execute("INSERT OR IGNORE INTO notifications(alert_id,device_id,channel,recipient,body,status,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
