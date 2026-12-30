@@ -1140,7 +1140,16 @@ async def lifespan(app: FastAPI):
     global scheduler_task, notification_task
     init_db()
     ensure_guardian_tables()
-    ensure_sara_developer_db()
+    try:
+        ensure_sara_developer_db()
+    except psycopg.OperationalError as exc:
+        # The developer database is optional; voice, device and parent services
+        # must still start when its external PostgreSQL instance is unavailable.
+        log.warning(
+            "SARA Developer API database unavailable during startup (%s); "
+            "developer endpoints will return 503 until PostgreSQL recovers",
+            type(exc).__name__,
+        )
     scheduler_task = asyncio.create_task(scheduler_loop())
     notification_task = asyncio.create_task(notification_retry_loop())
     yield
@@ -1197,8 +1206,12 @@ def sara_pg():
     database_url = DATABASE_URL
     if database_url.startswith("postgres://"):
         database_url = "postgresql://" + database_url[len("postgres://"):]
-    with psycopg.connect(database_url, row_factory=dict_row) as con:
-        yield con
+    try:
+        with psycopg.connect(database_url, row_factory=dict_row) as con:
+            yield con
+    except psycopg.OperationalError as exc:
+        # Keep optional developer APIs from turning a database outage into a 500.
+        raise HTTPException(503, "SARA developer database is temporarily unavailable.") from exc
 
 
 def ensure_sara_developer_db():
