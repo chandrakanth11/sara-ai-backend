@@ -1142,9 +1142,12 @@ async def lifespan(app: FastAPI):
     ensure_guardian_tables()
     try:
         ensure_sara_developer_db()
-    except psycopg.OperationalError as exc:
-        # The developer database is optional; voice, device and parent services
-        # must still start when its external PostgreSQL instance is unavailable.
+    except HTTPException as exc:
+        # sara_pg converts PostgreSQL connection failures to HTTP 503.
+        # Keep the optional developer database from preventing core services
+        # (voice, device, SOS, routines and parent portal) from starting.
+        if exc.status_code != 503:
+            raise
         log.warning(
             "SARA Developer API database unavailable during startup (%s); "
             "developer endpoints will return 503 until PostgreSQL recovers",
